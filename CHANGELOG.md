@@ -4,11 +4,54 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.3.0]
+
+### Added
+
+- Full-write-path `expectHash` optimistic locking across `/update`, `/delete`,
+  and `/toggle` in both the Host routes and Client `InstalledPanel`.
+- Content-bound SHA-256 `acknowledgementToken` verification for high-risk
+  installs and updates, plus Host-issued token round-tripping on `/update`.
+- Safe Host-side `!!js process.env.<VAR>` resolution (without `eval`) and
+  stored credential injection for installed-server connection probing in
+  `/diagnose`.
+- Cross-origin sensitive header stripping (`Authorization`, `Cookie`,
+  `x-api-key`, `api-key`, `x-auth-token`) and bounded streaming / early SSE
+  frame completion in HTTP `/diagnose` probes.
+- Installed-server `env` / `headers` management (`mapPatch`: keep, promote to
+  `!!js`, replace, remove, add) in `/update` and `InstalledPanel`.
+- Semantic backup diff preview endpoint (`POST /_dsh/mcp-installer/backup-diff`)
+  and inline restore diff confirmation in `BackupsPanel`.
+- Preview quick-fix actions (one-click HTTPS upgrade and inline package
+  version pinning) and layer/status filter pills in `InstalledPanel`.
+- Support for multiline TOML (arrays, inline tables, `"""` / `'''` strings),
+  pasted DSH `cordis.patch.yml` (preserving `!!js` tags), and Zed
+  `context_servers` in `src/parse.ts`.
+- Dedicated end-to-end probe test suite (`test/diagnose.test.mjs`) and
+  `.editorconfig`.
 
 ### Changed
 
+- Refreshed the English documentation screenshots
+  (`docs/images/mcp-installed.png`, `docs/images/mcp-import.png`) and added
+  `docs/images/mcp-preview.png`.
 - The documentation (README and CHANGELOG) is rewritten in plain English.
+- Deduplicated Host helpers (`src/shared.ts`), removed unused i18n keys, CSS
+  rules, icons, and leftover workspace files, and trimmed screenshot assets from
+  the published npm tarball.
+- Split the Client page into focused modules (`helpers.ts`, `styles.ts`,
+  `components.tsx`, `page.tsx`).
+- Consolidated duplicate tests and merged bundle/safety verification into
+  `node --test`.
+
+### Fixed
+
+- Enforced a single shared timeout budget across handshake and `tools/list` in
+  `/diagnose`, and aligned `clientInfo.version` with `package.json`.
+- Fixed TOML parsing inside untagged fenced code blocks (`[mcp_servers.*]`).
+- Fixed `ProbePanel` stale-state reuse on re-runs, activation polling after
+  `overwrite` or all-skipped installs, and hardcoded Chinese punctuation in the
+  Client UI.
 
 ## [1.2.0]
 

@@ -32,7 +32,6 @@ import yaml from 'js-yaml';
 import {
   BACKUP_KEEP,
   backupPatchFile,
-  hashPatchFile,
   isSafeBackupName,
   listBackups,
   pruneBackups,
@@ -45,8 +44,21 @@ import {
 import { assessSpecs } from './security.js';
 import { createTranslator } from './i18n/index.js';
 import type { Translator } from './i18n/types.js';
+import {
+  CREDENTIAL_KEY_RE,
+  SERVER_NAME_RE,
+  acknowledgementToken,
+  errorMessage,
+  isExactPlaceholder,
+  isRecord,
+  looksLikeSecretValue,
+  setOwnValue,
+  specFingerprint,
+  toEnvironmentExpression,
+} from './shared.js';
 import { JS_EXPRESSION_PREFIX } from './types.js';
 import type {
+  BackupDiffResponse,
   BackupEntry,
   BackupsResponse,
   ConflictStrategy,
@@ -55,6 +67,7 @@ import type {
   ExportResponse,
   InstallResponse,
   InstalledServer,
+  MapPatch,
   McpServerSpec,
   ServersResponse,
   ServerLayer,
@@ -63,7 +76,12 @@ import type {
   StatusResponse,
   Transport,
 } from './types.js';
-import type { HostContext, LoaderEntryFace, ProfileContextFace } from './dsh-api.js';
+import type {
+  HostContext,
+  LoaderEntryFace,
+  ProfileContextFace,
+  ToolRegistryFace,
+} from './dsh-api.js';
 
 /** The shipped MCP client plugin that owns one MCP server per row. */
 export const MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client';
@@ -82,7 +100,6 @@ const SPEC_KEYS = new Set([
 const TRANSPORTS = new Set<Transport>(['stdio', 'streamable-http', 'sse']);
 const SOURCES = new Set<SourceKind>(['paste', 'markdown', 'web']);
 const MAX_SPECS = 50;
-const MAX_NAME_LENGTH = 32;
 
 // The profile patch is YAML parsed by the loader's entry-list dialect, which
 // accepts `!!js` expressions. Represent those inertly so scanning never
@@ -207,20 +224,10 @@ export interface PatchScan {
 
 /** Scan raw patch text for loader ids and existing MCP server rows. */
 export function scanPatchText(text: string): PatchScan {
-  const scan: PatchScan = {
-    ok: false,
-    ids: new Set(),
-    servers: [],
-    managedServers: [],
-    disabled: new Set(),
-    transports: new Map(),
-  };
+  const scan = emptyScan(false);
   try {
     const document = text.trim() === '' ? [] : yaml.load(text, { schema: PATCH_SCHEMA });
-    if (!Array.isArray(document)) return scan;
-    walkRows(document, scan);
-    scan.ok = true;
-    return scan;
+    return scanDocument(document);
   } catch (error) {
     // The patch always belongs to the loader; when it cannot be parsed here,
     // fall back to a conservative text scan for duplicate detection.
@@ -233,6 +240,25 @@ export function scanPatchText(text: string): PatchScan {
     }
     return scan;
   }
+}
+
+function emptyScan(ok: boolean): PatchScan {
+  return {
+    ok,
+    ids: new Set(),
+    servers: [],
+    managedServers: [],
+    disabled: new Set(),
+    transports: new Map(),
+  };
+}
+
+function scanDocument(document: unknown): PatchScan {
+  const scan = emptyScan(false);
+  if (!Array.isArray(document)) return scan;
+  walkRows(document, scan);
+  scan.ok = true;
+  return scan;
 }
 
 function walkRows(rows: unknown, scan: PatchScan, inserted = false): void {
@@ -264,32 +290,27 @@ function walkRows(rows: unknown, scan: PatchScan, inserted = false): void {
 }
 
 /** An empty scan, for a patch file that does not exist. */
-const EMPTY_SCAN: PatchScan = {
-  ok: true,
-  ids: new Set(),
-  servers: [],
-  managedServers: [],
-  disabled: new Set(),
-  transports: new Map(),
-};
-
-function readPatchText(patchPath: string): string {
-  return readPatchFile(patchPath);
-}
+const EMPTY_SCAN: PatchScan = emptyScan(true);
 
 function readPatchTextSafe(path: string, warnings: string[], t: Translator): string {
   try {
-    return readPatchText(path);
+    return readPatchFile(path);
   } catch (error) {
     warnings.push(t.t('config.readFailed', { file: path, detail: errorMessage(error) }));
     return '';
   }
 }
 
+function isManagedServer(scan: PatchScan, id: string, serverName: string): boolean {
+  return scan.managedServers.some(
+    (managed) => managed.id === id && managed.serverName === serverName,
+  );
+}
+
 // ── layer attribution (shared by /status and /servers) ──────────────────────
 
 /** Which layer declares each row, so `/status` and `/servers` never disagree. */
-export interface LayerIndex {
+interface LayerIndex {
   /** Loader row id -> the layer that declares it. Id wins over name. */
   byId: Map<string, ServerLayer>;
   /** Server name -> layers that declare it, most specific first. */
@@ -378,7 +399,7 @@ export function validateSpec(
     if (!SPEC_KEYS.has(key)) throw new Error(t.t('config.specUnknownField', { key }));
   }
   const name = value.name;
-  if (typeof name !== 'string' || !new RegExp(`^[A-Za-z0-9_-]{1,${MAX_NAME_LENGTH}}$`, 'u').test(name)) {
+  if (typeof name !== 'string' || !SERVER_NAME_RE.test(name)) {
     throw new Error(t.t('config.nameInvalid', { name: String(name) }));
   }
   const transport = value.transport;
@@ -455,12 +476,7 @@ function readStringMap(
     if (typeof item !== 'string' || item.length > 8192) {
       throw new Error(t.t('config.mapValueInvalid', { name, label, key }));
     }
-    Object.defineProperty(out, key, {
-      value: item,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    setOwnValue(out, key, item);
   }
   return out;
 }
@@ -610,7 +626,7 @@ function prepareRead(ctx: HostContext, t: Translator): PrepareOutcome & { patchP
     return { ok: false, response: fail(t.t('config.resolveFailed', { detail: errorMessage(error) })) };
   }
   try {
-    return { ok: true, before: readPatchText(resolved.patchPath), patchPath: resolved.patchPath };
+    return { ok: true, before: readPatchFile(resolved.patchPath), patchPath: resolved.patchPath };
   } catch (error) {
     return {
       ok: false,
@@ -626,6 +642,7 @@ function prepareRead(ctx: HostContext, t: Translator): PrepareOutcome & { patchP
 /** One composed view of the profile: the single source for `/status` and `/servers`. */
 interface ComposedView {
   resolved: ResolvedPatch;
+  profileText: string;
   homePath: string | undefined;
   servers: InstalledServer[];
   toolsAvailable: boolean;
@@ -661,10 +678,6 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
     );
   }
   const index = collectLayerMap(profileScan, homeScan);
-  const isManaged = (server: ExistingServer): boolean =>
-    profileScan.managedServers.some(
-      (managed) => managed.id === server.id && managed.serverName === server.serverName,
-    );
 
   const toolNames = readToolNames(ctx, warnings, t);
   const toolsAvailable = toolNames !== undefined;
@@ -691,7 +704,7 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
           envKeys: [],
           headerKeys: [],
           layer,
-          editable: layer === 'profile' && isManaged(server),
+          editable: layer === 'profile' && isManagedServer(profileScan, server.id, server.serverName),
           disabled: scan.disabled.has(server.id),
           active: false,
           toolCount: 0,
@@ -701,6 +714,7 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
     }
     return {
       resolved,
+      profileText,
       homePath,
       servers: servers.sort((a, b) => a.serverName.localeCompare(b.serverName)),
       toolsAvailable,
@@ -728,7 +742,8 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
       .sort();
     const rawOptions: unknown = options;
     const rowDisabled = isRecord(rawOptions) && rawOptions.disabled === true;
-    servers.push({      id,
+    servers.push({
+      id,
       serverName,
       transport: typeof config.transport === 'string' ? config.transport : 'unknown',
       command: typeof config.command === 'string' ? config.command : undefined,
@@ -739,7 +754,7 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
       url: typeof config.url === 'string' ? config.url : undefined,
       headerKeys: isRecord(config.headers) ? Object.keys(config.headers) : [],
       layer: layerFor(index, id, serverName, claimed),
-      editable: isManaged({ id, serverName }),
+      editable: isManagedServer(profileScan, id, serverName),
       disabled: config.disabled === true || rowDisabled,
       active: entry.fiber !== undefined && entry.fiber.state === 2,
       toolCount: tools.length,
@@ -749,6 +764,7 @@ function collectComposedServers(ctx: HostContext, t: Translator): ComposedView {
 
   return {
     resolved,
+    profileText,
     homePath,
     servers: servers.sort((a, b) => a.serverName.localeCompare(b.serverName)),
     toolsAvailable,
@@ -822,12 +838,7 @@ export function readProfileStatus(
     };
   });
 
-  let hash: string;
-  try {
-    hash = sha256Hex(readPatchText(patchPath));
-  } catch {
-    hash = hashPatchFile(patchPath);
-  }
+  const hash = sha256Hex(view.profileText);
   let backups: BackupEntry[] = [];
   try {
     backups = listBackups(patchPath);
@@ -898,9 +909,7 @@ function readToolNames(
   t: Translator,
 ): string[] | undefined {
   try {
-    const tools = ctx.get('tools') as
-      | { schemas?: (scope?: unknown) => Array<{ name?: unknown }> }
-      | undefined;
+    const tools = ctx.get('tools') as ToolRegistryFace | undefined;
     if (!tools || typeof tools.schemas !== 'function') return undefined;
     return tools
       .schemas()
@@ -947,10 +956,6 @@ function collectExisting(
 ): ExistingIndex {
   const index = collectLayerMap(profileScan, homeScan);
   const claimed = new Set<ServerLayer>();
-  const isManaged = (server: ExistingServer): boolean =>
-    profileScan.managedServers.some(
-      (managed) => managed.id === server.id && managed.serverName === server.serverName,
-    );
   const byName = new Map<string, ExistingRef>();
   const byId = new Map<string, ExistingRef>();
   const remember = (ref: ExistingRef): void => {
@@ -963,7 +968,7 @@ function collectExisting(
       id: server.id,
       serverName: server.serverName,
       layer: 'profile',
-      editable: isManaged(server),
+      editable: isManagedServer(profileScan, server.id, server.serverName),
     });
   }
   for (const server of homeScan.servers) {
@@ -986,11 +991,26 @@ function collectExisting(
       id: resolvedId,
       serverName,
       layer: layerFor(index, resolvedId, serverName, claimed),
-      editable: isManaged({ id: resolvedId, serverName }),
+      editable: isManagedServer(profileScan, resolvedId, serverName),
     });
   }
 
   return { byName, byId, patchRows: profileScan.servers.length };
+}
+
+function isSpecAcknowledged(spec: McpServerSpec, acknowledged: unknown): boolean {
+  if (!Array.isArray(acknowledged)) return false;
+  const expectedToken = acknowledgementToken(spec);
+  const expectedFingerprint = specFingerprint(spec);
+  return acknowledged.some((item) => {
+    if (typeof item === 'string') return item === expectedToken;
+    return (
+      isRecord(item) &&
+      item.name === spec.name &&
+      typeof item.fingerprint === 'string' &&
+      item.fingerprint === expectedFingerprint
+    );
+  });
 }
 
 // ── install ─────────────────────────────────────────────────────────────────
@@ -1037,11 +1057,6 @@ export async function installIntoProfile(
         return fail(t.t('config.installInvalid', { detail: errorMessage(error) }));
       }
     }
-    const acknowledgedNames = new Set(
-      Array.isArray(acknowledged)
-        ? acknowledged.filter((item): item is string => typeof item === 'string')
-        : [],
-    );
 
     const names = new Set<string>();
     for (const spec of specs) {
@@ -1063,7 +1078,7 @@ export async function installIntoProfile(
       return fail(t.t('config.installBlockedHeader', { detail }));
     }
     const unacknowledged = specs.filter(
-      (spec) => risks[spec.name].requiresAcknowledgement && !acknowledgedNames.has(spec.name),
+      (spec) => risks[spec.name].requiresAcknowledgement && !isSpecAcknowledged(spec, acknowledged),
     );
     if (unacknowledged.length > 0) {
       return fail(
@@ -1292,6 +1307,33 @@ export async function installIntoProfile(
   });
 }
 
+function toYamlScalar(value: string): unknown {
+  if (value.startsWith(JS_EXPRESSION_PREFIX)) {
+    const expr = value.slice(JS_EXPRESSION_PREFIX.length).trim();
+    if (expr !== '') return { __jsExpr: expr };
+  }
+  return value;
+}
+
+function toYamlMap(map: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(map)) {
+    setOwnValue(out, key, toYamlScalar(value));
+  }
+  return out;
+}
+
+function renderMapForAssessment(map: unknown): Record<string, string> | undefined {
+  if (!isRecord(map)) return undefined;
+  const entries = Object.entries(map);
+  if (entries.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, raw] of entries) {
+    setOwnValue(out, key, typeof raw === 'string' ? raw : renderJsExpression(raw));
+  }
+  return out;
+}
+
 /** Merge an incoming spec into an existing loader row's config, keeping secrets. */
 function buildRowConfig(
   existing: Record<string, unknown>,
@@ -1305,12 +1347,12 @@ function buildRowConfig(
   if (spec.transport === 'stdio') {
     next.command = spec.command;
     next.args = spec.args ?? [];
-    if (spec.env) next.env = spec.env;
+    if (spec.env) next.env = toYamlMap(spec.env);
     delete next.url;
     delete next.headers;
   } else {
     next.url = spec.url;
-    if (spec.headers) next.headers = spec.headers;
+    if (spec.headers) next.headers = toYamlMap(spec.headers);
     delete next.command;
     delete next.args;
     delete next.env;
@@ -1318,6 +1360,94 @@ function buildRowConfig(
   if (spec.disabled === true) next.disabled = true;
   else if (spec.disabled === false) delete next.disabled;
   return next;
+}
+
+function readValidatedKeyList(
+  value: unknown,
+  field: 'remove' | 'toEnv',
+  name: string,
+  label: string,
+  t: Translator,
+): string[] {
+  if (!Array.isArray(value) || value.length > 128) {
+    throw new Error(t.t('config.mapPatchKeyList', { name, label, field }));
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.length > 256) {
+      throw new Error(t.t('config.mapKeyInvalid', { name, label }));
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function validateMapPatch(
+  value: unknown,
+  name: string,
+  label: string,
+  t: Translator,
+): MapPatch | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) {
+    throw new Error(
+      t.t('config.mapPatchInvalid', { name, label, detail: t.t('config.mapPatchNotObject') }),
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'set' && key !== 'remove' && key !== 'toEnv') {
+      throw new Error(
+        t.t('config.mapPatchInvalid', {
+          name,
+          label,
+          detail: t.t('config.mapPatchUnknownField', { key }),
+        }),
+      );
+    }
+  }
+  const patch: MapPatch = {};
+  if (value.set !== undefined) patch.set = readStringMap(value.set, name, label, t);
+  if (value.remove !== undefined) {
+    patch.remove = readValidatedKeyList(value.remove, 'remove', name, label, t);
+  }
+  if (value.toEnv !== undefined) {
+    patch.toEnv = readValidatedKeyList(value.toEnv, 'toEnv', name, label, t);
+  }
+  return patch;
+}
+
+function applyMapPatch(
+  existing: unknown,
+  patch: MapPatch | undefined,
+  name: string,
+  label: string,
+  t: Translator,
+): Record<string, unknown> | undefined {
+  const next: Record<string, unknown> = {};
+  if (isRecord(existing)) {
+    for (const [key, value] of Object.entries(existing)) {
+      setOwnValue(next, key, value);
+    }
+  }
+  if (patch) {
+    for (const key of patch.remove ?? []) {
+      delete next[key];
+    }
+    for (const key of patch.toEnv ?? []) {
+      if (!Object.hasOwn(next, key)) continue;
+      const current = next[key];
+      if (isRecord(current) && typeof current.__jsExpr === 'string') continue;
+      const rawText = typeof current === 'string' ? current : String(current);
+      setOwnValue(next, key, toYamlScalar(toEnvironmentExpression(rawText, key)));
+    }
+    for (const [key, value] of Object.entries(patch.set ?? {})) {
+      setOwnValue(next, key, toYamlScalar(value));
+    }
+    if (Object.keys(next).length > 128) {
+      throw new Error(t.t('config.mapTooMany', { name, label }));
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 // ── update ──────────────────────────────────────────────────────────────────
@@ -1331,6 +1461,7 @@ export async function updateProfileServer(
   acknowledged: unknown,
   t: Translator = createTranslator('zh'),
   expectHash?: unknown,
+  mapPatch?: unknown,
 ): Promise<InstallResponse> {
   return serialized(() => {
     const identity = validateServerIdentity(idValue, nameValue, t);
@@ -1342,6 +1473,14 @@ export async function updateProfileServer(
       return fail(t.t('config.updateInvalid', { detail: errorMessage(error) }));
     }
     if (spec.name !== identity.name) return fail(t.t('config.nameCannotChange'));
+
+    const targetField = spec.transport === 'stdio' ? 'env' : 'headers';
+    let validatedPatch: MapPatch | undefined;
+    try {
+      validatedPatch = validateMapPatch(mapPatch, identity.name, targetField, t);
+    } catch (error) {
+      return fail(errorMessage(error));
+    }
 
     const prepared = prepareRead(ctx, t);
     if (!prepared.ok) return prepared.response;
@@ -1360,50 +1499,44 @@ export async function updateProfileServer(
     }
     if (spec.transport !== existingTransport) return fail(t.t('config.transportCannotChange'));
 
-    // Secret values stay in the Host and are carried through the row rewrite.
+    let nextYamlMap: Record<string, unknown> | undefined;
+    try {
+      nextYamlMap = applyMapPatch(config[targetField], validatedPatch, identity.name, targetField, t);
+    } catch (error) {
+      return fail(errorMessage(error));
+    }
+
+    // Secret values stay in the Host and are carried (or patched) through the row rewrite.
+    const nextAssessMap = renderMapForAssessment(nextYamlMap);
     const assessedSpec: McpServerSpec = {
       ...spec,
-      env: isRecord(config.env) ? (config.env as Record<string, string>) : undefined,
-      headers: isRecord(config.headers) ? (config.headers as Record<string, string>) : undefined,
+      env: targetField === 'env' ? nextAssessMap : undefined,
+      headers: targetField === 'headers' ? nextAssessMap : undefined,
     };
     const risk = assessSpecs([assessedSpec], t)[spec.name];
     if (!risk.installable) {
       return fail(t.t('config.updateBlocked', { reasons: risk.reasons.join('；') }));
     }
-    const acknowledgedNames = new Set(
-      Array.isArray(acknowledged)
-        ? acknowledged.filter((item): item is string => typeof item === 'string')
-        : [],
-    );
-    if (risk.requiresAcknowledgement && !acknowledgedNames.has(spec.name)) {
+    if (risk.requiresAcknowledgement && !isSpecAcknowledged(assessedSpec, acknowledged)) {
       return {
         ok: false,
         acknowledgementRequired: true,
+        acknowledgementToken: acknowledgementToken(assessedSpec),
         message: t.t('config.updateAckRequired', { name: spec.name }),
         error: 'acknowledgement-required',
       };
     }
 
-    const nextConfig: Record<string, unknown> = {
-      ...config,
-      serverName: spec.name,
-      transport: spec.transport,
-    };
-    if (spec.transport === 'stdio') {
-      nextConfig.command = spec.command;
-      nextConfig.args = spec.args ?? [];
-      if (spec.env) nextConfig.env = spec.env;
-      delete nextConfig.url;
-      delete nextConfig.headers;
+    const editSpec: McpServerSpec = { ...spec };
+    delete editSpec.env;
+    delete editSpec.headers;
+    const nextConfig = buildRowConfig(config, editSpec);
+    if (nextYamlMap) {
+      nextConfig[targetField] = nextYamlMap;
     } else {
-      nextConfig.url = spec.url;
-      if (spec.headers) nextConfig.headers = spec.headers;
-      delete nextConfig.command;
-      delete nextConfig.args;
-      delete nextConfig.env;
+      delete nextConfig[targetField];
     }
-    if (spec.disabled === true) nextConfig.disabled = true;
-    else if (spec.disabled === false) delete nextConfig.disabled;
+
     const nextRow = { ...located.row, config: nextConfig };
     const next = replaceLocatedRow(before, located.range, nextRow);
     const check = scanPatchText(next);
@@ -1544,12 +1677,7 @@ export async function toggleProfileServer(
 // ── backups and restore ─────────────────────────────────────────────────────
 
 /** `/backups`: timestamped snapshots available for the profile patch. */
-export function readBackups(
-  ctx: HostContext,
-  // Accepted for signature symmetry with the other Host entry points; every
-  // string here is a file name or a timestamp, so nothing needs translating.
-  _t: Translator = createTranslator('zh'),
-): BackupsResponse {
+export function readBackups(ctx: HostContext): BackupsResponse {
   const resolved = resolveProfilePatch(ctx);
   return {
     ok: true,
@@ -1596,59 +1724,155 @@ export async function restoreBackup(
   });
 }
 
-// ── redacted export ─────────────────────────────────────────────────────────
-
-/** Key names that always hold a credential, even when the value looks random. */
-const CREDENTIAL_KEY_RE = /(?:key|token|secret|password|passwd|credential|auth)/iu;
-
-/** A `${VAR}` / `$env:VAR` / `%VAR%` placeholder is already safe to export. */
-function isPlaceholderValue(value: string): boolean {
-  return (
-    /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/u.test(value) ||
-    /^\$env:[A-Za-z_][A-Za-z0-9_]*$/u.test(value) ||
-    /^%[A-Za-z_][A-Za-z0-9_]*%$/u.test(value) ||
-    /^<[^<>]*>$/u.test(value)
+function hashInsertedRow(row: InsertedMcpRow): string {
+  const sortPairs = (map: Record<string, string> | undefined) =>
+    map ? Object.keys(map).sort().map((key) => [key, map[key]]) : [];
+  return sha256Hex(
+    JSON.stringify({
+      id: row.id,
+      serverName: row.serverName,
+      transport: typeof row.config.transport === 'string' ? row.config.transport : '',
+      command: typeof row.config.command === 'string' ? row.config.command : '',
+      args: Array.isArray(row.config.args) ? row.config.args : [],
+      url: typeof row.config.url === 'string' ? row.config.url : '',
+      disabled: row.row.disabled === true || row.config.disabled === true,
+      env: sortPairs(renderMapForAssessment(row.config.env)),
+      headers: sortPairs(renderMapForAssessment(row.config.headers)),
+    }),
   );
 }
 
-/** Shannon entropy per character, used to spot random-looking tokens. */
-function shannonEntropy(value: string): number {
-  if (value === '') return 0;
-  const counts = new Map<string, number>();
-  for (const character of value) {
-    counts.set(character, (counts.get(character) ?? 0) + 1);
+function indexRowHashes(rows: InsertedMcpRow[]): Map<string, string> {
+  const grouped = new Map<string, string[]>();
+  for (const row of rows) {
+    const list = grouped.get(row.serverName) ?? [];
+    list.push(hashInsertedRow(row));
+    grouped.set(row.serverName, list);
   }
-  let entropy = 0;
-  for (const count of counts.values()) {
-    const probability = count / value.length;
-    entropy -= probability * Math.log2(probability);
+  const out = new Map<string, string>();
+  for (const [name, hashes] of grouped) {
+    out.set(name, hashes.length === 1 ? hashes[0] : hashes.sort().join(','));
   }
-  return entropy;
+  return out;
 }
 
-/**
- * Value-shape heuristic for "this looks like a live secret".
- *
- * `src/security.ts` owns the risk wording; this local copy exists so the export
- * path can redact without depending on the assessor's exact return shape.
- */
-function isLikelySecretValue(value: string): boolean {
-  if (value.length < 8) return false;
-  if (/^sk-[A-Za-z0-9_-]{8,}$/u.test(value)) return true;
-  if (/^(?:sk-ant|ghp|gho|ghu|ghs|github_pat|xoxb|xoxp|xoxa|AKIA|ASIA)[-_A-Za-z0-9]{8,}$/u.test(value)) {
-    return true;
+/** `/backup-diff`: compare the current profile patch against one timestamped backup. */
+export function diffBackup(
+  ctx: HostContext,
+  nameValue: unknown,
+  t: Translator = createTranslator('zh'),
+): BackupDiffResponse | InstallResponse {
+  if (typeof nameValue !== 'string' || !isSafeBackupName(nameValue)) {
+    return fail(t.t('config.backupNameInvalid'));
   }
-  if (/^Bearer\s+\S{8,}$/iu.test(value)) return true;
-  if (/^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}$/u.test(value)) return true;
-  if (
-    value.length >= 32 &&
-    /^[A-Za-z0-9+/=_-]+$/u.test(value) &&
-    shannonEntropy(value) >= 3.5
-  ) {
-    return true;
+  const prepared = prepareRead(ctx, t);
+  if (!prepared.ok) return prepared.response;
+  const { before } = prepared;
+  const patchPath = prepared.patchPath ?? '';
+
+  const currentScan = scanPatchText(before);
+  if (!currentScan.ok) {
+    return fail(t.t('config.patchParseInvalid', { detail: currentScan.error ?? '' }));
   }
-  return false;
+  const backupText = readBackup(patchPath, nameValue);
+  if (backupText === undefined) return fail(t.t('config.backupMissing', { name: nameValue }));
+  if (!scanPatchText(backupText).ok) {
+    return fail(t.t('config.backupInvalid', { name: nameValue }));
+  }
+
+  const currentRows = collectProfileRows(before);
+  const backupRows = collectProfileRows(backupText);
+  const currentMap = indexRowHashes(currentRows);
+  const backupMap = indexRowHashes(backupRows);
+
+  const added: string[] = [];
+  const removed: string[] = [];
+  const changed: string[] = [];
+  let unchanged = 0;
+
+  for (const [name, backupHash] of backupMap) {
+    const currentHash = currentMap.get(name);
+    if (currentHash === undefined) added.push(name);
+    else if (currentHash !== backupHash) changed.push(name);
+    else unchanged += 1;
+  }
+  for (const name of currentMap.keys()) {
+    if (!backupMap.has(name)) removed.push(name);
+  }
+
+  return {
+    ok: true,
+    name: nameValue,
+    added: added.sort(),
+    removed: removed.sort(),
+    changed: changed.sort(),
+    unchanged,
+    currentCount: currentRows.length,
+    backupCount: backupRows.length,
+  };
 }
+
+/** Host-side lookup of env/header entries (including `!!js`) for diagnosing installed servers. */
+export function readServerSecrets(
+  ctx: HostContext,
+  idValue: unknown,
+  nameValue: unknown,
+): { env?: Record<string, string>; headers?: Record<string, string> } | undefined {
+  const t = createTranslator('zh');
+  const identity = validateServerIdentity(idValue, nameValue, t);
+  if (!identity.ok) return undefined;
+
+  const fromConfig = (
+    config: Record<string, unknown>,
+  ): { env?: Record<string, string>; headers?: Record<string, string> } | undefined => {
+    const env = renderMapForAssessment(config.env);
+    const headers = renderMapForAssessment(config.headers);
+    if (!env && !headers) return undefined;
+    const out: { env?: Record<string, string>; headers?: Record<string, string> } = {};
+    if (env) out.env = env;
+    if (headers) out.headers = headers;
+    return out;
+  };
+
+  const scanFile = (path: string | undefined) => {
+    if (!path) return undefined;
+    let text = '';
+    try {
+      text = readPatchFile(path);
+    } catch {
+      return undefined;
+    }
+    const rows = collectProfileRows(text);
+    const exact = rows.find((row) => row.id === identity.id && row.serverName === identity.name);
+    if (exact) return fromConfig(exact.config);
+    const byName = rows.find((row) => row.serverName === identity.name);
+    if (byName) return fromConfig(byName.config);
+    return undefined;
+  };
+
+  const fromProfile = scanFile(resolveProfilePatch(ctx).patchPath);
+  if (fromProfile) return fromProfile;
+
+  const fromHome = scanFile(resolveHomePatchPath(ctx));
+  if (fromHome) return fromHome;
+
+  for (const entry of readLoaderEntries(ctx, [], t)) {
+    const options = entry.options;
+    if (!options || options.name !== MCP_CLIENT_PACKAGE) continue;
+    const config = isRecord(options.config) ? options.config : {};
+    const serverName =
+      (typeof config.serverName === 'string' && config.serverName.trim()) ||
+      deriveServerNameFromId(typeof options.id === 'string' ? options.id : '');
+    const id = typeof options.id === 'string' && options.id ? options.id : `mcp-${serverName}`;
+    if ((id === identity.id && serverName === identity.name) || serverName === identity.name) {
+      const secrets = fromConfig(config);
+      if (secrets) return secrets;
+    }
+  }
+  return undefined;
+}
+
+// ── redacted export ─────────────────────────────────────────────────────────
 
 /** `Authorization` -> `${AUTHORIZATION}`, `api-key` -> `${API_KEY}`. */
 function placeholderFor(key: string, value: string): string {
@@ -1674,20 +1898,15 @@ function exportStringMap(
       // never the resolved value.
       redacted.push(key);
       exported = placeholderFor(key, '');
-    } else if (isPlaceholderValue(text)) {
+    } else if (isExactPlaceholder(text)) {
       exported = text;
-    } else if (isLikelySecretValue(text) || CREDENTIAL_KEY_RE.test(key)) {
+    } else if (looksLikeSecretValue(text) || CREDENTIAL_KEY_RE.test(key)) {
       redacted.push(key);
       exported = placeholderFor(key, text);
     } else {
       exported = text;
     }
-    Object.defineProperty(out, key, {
-      value: exported,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    setOwnValue(out, key, exported);
   }
   return out;
 }
@@ -1699,27 +1918,20 @@ function renderJsExpression(value: unknown): string {
   return String(value);
 }
 
-interface ProfileRow {
+interface InsertedMcpRow {
+  row: Record<string, unknown>;
   id: string;
   serverName: string;
   config: Record<string, unknown>;
 }
 
-/** Every MCP row this profile patch inserts, with its full config. */
-function collectProfileRows(text: string): ProfileRow[] {
-  const rows: ProfileRow[] = [];
-  let document: unknown;
-  try {
-    document = text.trim() === '' ? [] : yaml.load(text, { schema: PATCH_SCHEMA });
-  } catch {
-    return rows;
-  }
-  walkProfileConfigs(document, rows, false);
-  return rows;
-}
-
-function walkProfileConfigs(rows: unknown, out: ProfileRow[], inserted: boolean): void {
-  if (!Array.isArray(rows)) return;
+/** Every MCP row inserted by this profile patch, with its raw row and config. */
+function collectInsertedRows(
+  rows: unknown,
+  out: InsertedMcpRow[] = [],
+  inserted = false,
+): InsertedMcpRow[] {
+  if (!Array.isArray(rows)) return out;
   for (const value of rows) {
     if (!isRecord(value)) continue;
     if (
@@ -1731,16 +1943,29 @@ function walkProfileConfigs(rows: unknown, out: ProfileRow[], inserted: boolean)
     ) {
       const serverName = value.config.serverName.trim();
       out.push({
+        row: value,
         id: typeof value.id === 'string' ? value.id : `mcp-${serverName}`,
         serverName,
         config: value.config,
       });
     }
-    if (Array.isArray(value.insert)) walkProfileConfigs(value.insert, out, true);
+    if (Array.isArray(value.insert)) collectInsertedRows(value.insert, out, true);
     if (value.group === true && Array.isArray(value.config)) {
-      walkProfileConfigs(value.config, out, inserted);
+      collectInsertedRows(value.config, out, inserted);
     }
   }
+  return out;
+}
+
+/** Every MCP row this profile patch inserts, parsed safely for export. */
+function collectProfileRows(text: string): InsertedMcpRow[] {
+  let document: unknown;
+  try {
+    document = text.trim() === '' ? [] : yaml.load(text, { schema: PATCH_SCHEMA });
+  } catch {
+    return [];
+  }
+  return collectInsertedRows(document);
 }
 
 /**
@@ -1749,13 +1974,9 @@ function walkProfileConfigs(rows: unknown, out: ProfileRow[], inserted: boolean)
  * Every value that could be a credential is replaced by a `${NAME}`
  * placeholder, so the result is safe to paste into another tool or a ticket.
  */
-export function exportRedacted(
-  ctx: HostContext,
-  // Accepted for signature symmetry; the export payload is data, not prose.
-  _t: Translator = createTranslator('zh'),
-): ExportResponse {
+export function exportRedacted(ctx: HostContext): ExportResponse {
   const resolved = resolveProfilePatch(ctx);
-  const text = readPatchText(resolved.patchPath);
+  const text = readPatchFile(resolved.patchPath);
   const rows = collectProfileRows(text);
   const redacted: string[] = [];
   const mcpServers: Record<string, Record<string, unknown>> = {};
@@ -1782,12 +2003,7 @@ export function exportRedacted(
       if (headers) entry.headers = headers;
     }
     if (config.disabled === true) entry.disabled = true;
-    Object.defineProperty(mcpServers, row.serverName, {
-      value: entry,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    setOwnValue(mcpServers, row.serverName, entry);
   }
   return {
     ok: true,
@@ -1813,7 +2029,7 @@ function validateServerIdentity(
     typeof idValue !== 'string' ||
     !/^[A-Za-z0-9_.:-]{1,128}$/u.test(idValue) ||
     typeof nameValue !== 'string' ||
-    !new RegExp(`^[A-Za-z0-9_-]{1,${MAX_NAME_LENGTH}}$`, 'u').test(nameValue)
+    !SERVER_NAME_RE.test(nameValue)
   ) {
     return { ok: false, message: t.t('config.identityInvalid') };
   }
@@ -1839,7 +2055,7 @@ function locateProfileServer(
   if (!Array.isArray(document)) {
     return { ok: false, message: t.t('config.patchNotSequence') };
   }
-  const relatedRows = scanPatchText(text).managedServers.filter(
+  const relatedRows = scanDocument(document).managedServers.filter(
     (server) => server.id === id || server.serverName === name,
   );
   if (
@@ -1855,8 +2071,9 @@ function locateProfileServer(
           : t.t('config.rowDuplicated', { name, id }),
     };
   }
-  const matches: Record<string, unknown>[] = [];
-  collectInsertedProfileRows(document, id, name, matches);
+  const matches = collectInsertedRows(document)
+    .filter((item) => item.row.id === id && item.config.serverName === name)
+    .map((item) => item.row);
   if (matches.length !== 1) {
     return {
       ok: false,
@@ -1871,36 +2088,7 @@ function locateProfileServer(
   return { ok: true, row: matches[0], range };
 }
 
-function collectInsertedProfileRows(
-  rows: unknown,
-  id: string,
-  name: string,
-  matches: Record<string, unknown>[],
-  inserted = false,
-): void {
-  if (!Array.isArray(rows)) return;
-  for (const value of rows) {
-    if (!isRecord(value)) continue;
-    const config = isRecord(value.config) ? value.config : {};
-    if (
-      inserted &&
-      value.name === MCP_CLIENT_PACKAGE &&
-      value.id === id &&
-      config.serverName === name
-    ) {
-      matches.push(value);
-    }
-    if (Array.isArray(value.insert)) collectInsertedProfileRows(value.insert, id, name, matches, true);
-    if (value.group === true && Array.isArray(value.config)) {
-      collectInsertedProfileRows(value.config, id, name, matches, inserted);
-    }
-  }
-}
-
-function findSingleRowInsertWrapper(
-  text: string,
-  range: { start: number; end: number },
-): { start: number } | undefined {
+function splitLinesWithOffsets(text: string): Array<{ start: number; text: string }> {
   const lines: Array<{ start: number; text: string }> = [];
   let offset = 0;
   for (const line of text.match(/.*(?:\n|$)/gu) ?? []) {
@@ -1908,6 +2096,14 @@ function findSingleRowInsertWrapper(
     lines.push({ start: offset, text: line.replace(/\r?\n$/u, '') });
     offset += line.length;
   }
+  return lines;
+}
+
+function findSingleRowInsertWrapper(
+  text: string,
+  range: { start: number; end: number },
+): { start: number } | undefined {
+  const lines = splitLinesWithOffsets(text);
   const targetIndex = lines.findIndex((line) => line.start === range.start);
   if (targetIndex < 0) return undefined;
   const targetIndent = /^\s*/u.exec(lines[targetIndex].text)?.[0].length ?? 0;
@@ -1935,13 +2131,7 @@ function findSingleRowInsertWrapper(
 }
 
 function locateRowRange(text: string, id: string): { start: number; end: number } | undefined {
-  const lines: Array<{ start: number; text: string }> = [];
-  let offset = 0;
-  for (const line of text.match(/.*(?:\n|$)/gu) ?? []) {
-    if (line === '') continue;
-    lines.push({ start: offset, text: line.replace(/\r?\n$/u, '') });
-    offset += line.length;
-  }
+  const lines = splitLinesWithOffsets(text);
   const matches: Array<{ index: number; indent: number }> = [];
   for (let index = 0; index < lines.length; index += 1) {
     const match = /^(\s*)-\s+id:\s*["']?([A-Za-z0-9_.:-]+)["']?\s*(?:#.*)?$/u.exec(lines[index].text);
@@ -1985,12 +2175,4 @@ function replaceLocatedRow(
 
 function fail(message: string): InstallResponse {
   return { ok: false, message, error: message };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -40,13 +40,6 @@ jobs:
           node scripts/build.mjs
           node --test test/*.test.mjs 2>&1 | tee test-output.log
 
-      - name: Verify built bundle
-        if: success()
-        run: |
-          node scripts/verify-build.mjs
-          node scripts/verify-client.mjs
-          node scripts/verify-safety.mjs
-
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v4

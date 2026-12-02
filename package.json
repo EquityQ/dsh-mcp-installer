@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-installer",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "MCP installer settings page for DeepSeek Harness: paste or import an MCP configuration, edit and review it, test the connection, then write the servers into the current profile's cordis.patch.yml with backups and rollback.",
   "license": "MIT",
   "repository": {
@@ -37,8 +37,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "CHANGELOG.md",
-    "docs/images/*.png"
+    "CHANGELOG.md"
   ],
   "icon": "./icon.svg",
   "scripts": {
@@ -46,9 +45,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build.mjs && node --test test/*.test.mjs",
     "scan:secrets": "node scripts/scan-secrets.mjs",
-    "verify": "node scripts/scan-secrets.mjs && node scripts/build.mjs && node scripts/verify-build.mjs && node scripts/verify-client.mjs && node scripts/verify-safety.mjs",
+    "verify": "npm run typecheck && npm run scan:secrets && npm test",
     "prepare": "npm run build",
-    "prepublishOnly": "npm run typecheck && npm run scan:secrets && npm test && node scripts/verify-build.mjs && node scripts/verify-client.mjs && node scripts/verify-safety.mjs"
+    "prepublishOnly": "npm run verify"
   },
   "dsh": {
     "manifestVersion": 1,

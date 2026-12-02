@@ -29,7 +29,16 @@ import yaml from 'js-yaml';
 import pkg from '../package.json';
 import { createTranslator } from './i18n/index.js';
 import type { Translator } from './i18n/types.js';
+import { SERVER_NAME_RE, errorMessage, isRecord, setOwnValue } from './shared.js';
+import { JS_EXPRESSION_PREFIX } from './types.js';
 import type { McpServerSpec, ParseWarning, SourceKind, Transport } from './types.js';
+
+const yamlJsTag = new yaml.Type('tag:yaml.org,2002:js', {
+  kind: 'scalar',
+  resolve: (data: unknown) => typeof data === 'string' && data.length > 0,
+  construct: (data: unknown) => `${JS_EXPRESSION_PREFIX}${String(data)}`,
+});
+const YAML_SCHEMA = yaml.DEFAULT_SCHEMA.extend([yamlJsTag]);
 
 /**
  * Product version sent in the `user-agent` header.
@@ -54,8 +63,6 @@ const MAX_QUEUED_FETCHES = 8;
 
 /** How many distinct VS Code variable names a hint lists before truncating. */
 const MAX_HINT_ITEMS = 5;
-
-const NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 /** A parsed source: normalized specs plus the localized notes about them. */
 export interface ParseOutcome {
@@ -629,7 +636,7 @@ function parseCodeBlock(block: CodeBlock, source: SourceKind, notes: Notes): Mcp
     }
   } else if (lang === 'yaml' || lang === 'yml') {
     try {
-      const data = yaml.load(content);
+      const data = yaml.load(content, { schema: YAML_SCHEMA });
       if (data !== undefined && data !== null) {
         specs.push(...extractSpecsFromStructured(data, source, notes, where));
       }
@@ -653,7 +660,7 @@ function parseCodeBlock(block: CodeBlock, source: SourceKind, notes: Notes): Mcp
     const data = tryStructuredDocument(content);
     if (data !== undefined) specs.push(...extractSpecsFromStructured(data, source, notes, where));
     if (specs.length === 0) specs.push(...extractCliSpecs(content, source, notes));
-    if (specs.length === 0 && /^\s*\[mcp_servers\]/mu.test(content)) {
+    if (specs.length === 0 && /(?:^|\n)\s*\[mcp_servers[.\]]/mu.test(content)) {
       specs.push(...extractSpecsFromStructured(parseToml(content), source, notes, where));
     }
     if (specs.length === 0) specs.push(...extractLooseJsonObjects(content, source, notes));
@@ -681,7 +688,7 @@ function tryStructuredDocument(text: string): unknown {
     }
   }
   try {
-    const data = yaml.load(text);
+    const data = yaml.load(text, { schema: YAML_SCHEMA });
     if (typeof data === 'object' && data !== null) return data;
   } catch {
     // not YAML either
@@ -714,12 +721,41 @@ interface LocatedCollection {
   container: string;
 }
 
+function collectPatchEntries(rows: unknown[]): Array<[string, unknown]> {
+  const out: Array<[string, unknown]> = [];
+  const walk = (list: unknown[]) => {
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      if (item.name === '@deepseek-ai/dsh-mcp-client' && isRecord(item.config)) {
+        const config = item.config;
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        const serverName =
+          firstString(config.serverName, config.server_name, config.name) ??
+          (id.startsWith('mcp-') ? id.slice(4) : id);
+        const merged: Record<string, unknown> = { ...config };
+        if (item.disabled === true && merged.disabled === undefined) merged.disabled = true;
+        out.push([serverName, merged]);
+      }
+      if (Array.isArray(item.insert)) walk(item.insert);
+      if (item.group === true && Array.isArray(item.config)) walk(item.config);
+    }
+  };
+  walk(rows);
+  return out;
+}
+
 function locateServerCollection(data: unknown): LocatedCollection | undefined {
+  if (Array.isArray(data)) {
+    const patchEntries = collectPatchEntries(data);
+    if (patchEntries.length > 0) return { entries: patchEntries, container: 'cordis.patch' };
+    return undefined;
+  }
   if (!isRecord(data)) return undefined;
   const candidates: Array<[string, unknown]> = [
     ['mcpServers', data.mcpServers],
     ['mcp_servers', data.mcp_servers],
     ['mcp.servers', isRecord(data.mcp) ? data.mcp.servers : undefined],
+    ['context_servers', data.context_servers],
     ['servers', data.servers],
   ];
   for (const [label, candidate] of candidates) {
@@ -779,7 +815,13 @@ function normalizeSpec(
     return undefined;
   }
 
-  const commandRaw = typeof raw.command === 'string' ? raw.command.trim() : '';
+  const nestedCommand = isRecord(raw.command) ? raw.command : undefined;
+  const commandRaw =
+    typeof raw.command === 'string'
+      ? raw.command.trim()
+      : nestedCommand && typeof nestedCommand.path === 'string'
+        ? nestedCommand.path.trim()
+        : '';
   const urlRaw = firstString(raw.url, raw.serverUrl, raw.server_url, raw.endpoint)?.trim() ?? '';
   const declaredType = (
     (typeof raw.transport === 'string' ? raw.transport : undefined) ??
@@ -795,7 +837,7 @@ function normalizeSpec(
   }
 
   let command = commandRaw || undefined;
-  let args = toStrArray(raw.args ?? raw.arguments, notes, name, 'args');
+  let args = toStrArray(raw.args ?? raw.arguments ?? nestedCommand?.args, notes, name, 'args');
   const url = urlRaw || undefined;
   if (command && /\s/u.test(command)) {
     const parts = shellSplit(command);
@@ -807,7 +849,7 @@ function normalizeSpec(
       note(notes, 'parse.commandHasSpace', { where, name });
     }
   }
-  const env = toStringMap(raw.env, notes, name, 'env');
+  const env = toStringMap(raw.env ?? nestedCommand?.env, notes, name, 'env');
   const headers = toStringMap(raw.headers ?? raw.http_headers ?? raw.httpHeaders, notes, name, 'headers');
 
   noteEnvFile(notes, raw, name, where);
@@ -894,7 +936,7 @@ function sanitizeName(input: string, notes: Notes): string {
     .slice(0, 32);
   cleaned = cleaned.replace(/^-+|-+$/gu, '');
   if (!cleaned) return '';
-  if (cleaned !== original || !NAME_RE.test(original)) {
+  if (cleaned !== original || !SERVER_NAME_RE.test(original)) {
     note(notes, 'parse.nameSanitized', { original, cleaned });
   }
   return cleaned;
@@ -975,6 +1017,7 @@ function toStringMap(
 
 function looksLikeServerSpec(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false;
+  if (isRecord(value.command) && typeof value.command.path === 'string') return true;
   return (
     typeof value.command === 'string' ||
     typeof value.url === 'string' ||
@@ -1084,7 +1127,7 @@ function isShellLang(lang: string): boolean {
 }
 
 function blockMentionsMcp(content: string): boolean {
-  return /mcpServers|mcp_servers|serverName|"command"|'command'|(?:claude|codex)\s+mcp\s+add/iu.test(
+  return /mcpServers|mcp_servers|context_servers|dsh-mcp-client|serverName|"command"|'command'|(?:claude|codex)\s+mcp\s+add/iu.test(
     content,
   );
 }
@@ -1399,7 +1442,7 @@ function extractLooseJsonObjects(
       data = JSON.parse(candidate);
     } catch {
       try {
-        data = yaml.load(candidate);
+        data = yaml.load(candidate, { schema: YAML_SCHEMA });
       } catch {
         continue;
       }
@@ -1414,47 +1457,120 @@ function extractLooseJsonObjects(
 
 // ── TOML (the Codex `mcp_servers` subset) ───────────────────────────────────
 
-/** Parse the TOML subset Codex configs use: tables, strings, arrays, inline tables. */
+/** Parse the TOML subset Codex configs use: tables, strings (including multiline), arrays, inline tables. */
 export function parseToml(text: string): Record<string, unknown> {
   const root = createTomlObject();
   let current: Record<string, unknown> = root;
 
-  for (const rawLine of text.split(/\r?\n/u)) {
-    const line = stripTomlComment(rawLine).trim();
-    if (!line) continue;
-    if (line.startsWith('[[')) continue; // arrays of tables are irrelevant for mcp_servers
-    const section = /^\[(.+)\]$/u.exec(line);
+  for (const statement of collectTomlStatements(text)) {
+    if (statement.startsWith('[[')) continue; // arrays of tables are irrelevant for mcp_servers
+    const section = /^\[(.+)\]$/su.exec(statement);
     if (section) {
       const path = splitTomlPath(section[1]);
       if (path.length === 0) continue;
       current = ensurePath(root, path);
       continue;
     }
-    const eq = findTopLevel(line, '=');
+    const eq = findTopLevel(statement, '=');
     if (eq < 0) continue;
-    const key = parseTomlKey(line.slice(0, eq));
+    const key = parseTomlKey(statement.slice(0, eq));
     if (!key) continue;
-    const value = parseTomlValue(line.slice(eq + 1).trim());
+    const value = parseTomlValue(statement.slice(eq + 1).trim());
     current[key] = value;
   }
   return root;
 }
 
-function stripTomlComment(line: string): string {
-  let inString: '"' | "'" | null = null;
-  let escaped = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (inString) {
-      if (inString === '"' && escaped) escaped = false;
-      else if (inString === '"' && char === '\\') escaped = true;
-      else if (char === inString) inString = null;
+function collectTomlStatements(text: string): string[] {
+  const statements: string[] = [];
+  let buffer = '';
+  let depth = 0;
+  let multiQuote: '"""' | "'''" | null = null;
+
+  for (const rawLine of text.split(/\r?\n/u)) {
+    let segment = '';
+    let inSingleLine: '"' | "'" | null = null;
+    let escaped = false;
+
+    for (let index = 0; index < rawLine.length; index += 1) {
+      const char = rawLine[index];
+      if (multiQuote !== null) {
+        segment += char;
+        if (multiQuote === '"""' && escaped) {
+          escaped = false;
+          continue;
+        }
+        if (multiQuote === '"""' && char === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (rawLine.startsWith(multiQuote, index)) {
+          const extra1 = rawLine[index + 3] === multiQuote[0];
+          const extra2 = extra1 && rawLine[index + 4] === multiQuote[0];
+          if (extra2) {
+            segment += rawLine.slice(index + 1, index + 5);
+            index += 4;
+          } else if (extra1) {
+            segment += rawLine.slice(index + 1, index + 4);
+            index += 3;
+          } else {
+            segment += rawLine.slice(index + 1, index + 3);
+            index += 2;
+          }
+          multiQuote = null;
+        }
+        continue;
+      }
+
+      if (inSingleLine !== null) {
+        segment += char;
+        if (inSingleLine === '"' && escaped) escaped = false;
+        else if (inSingleLine === '"' && char === '\\') escaped = true;
+        else if (char === inSingleLine) inSingleLine = null;
+        continue;
+      }
+
+      if (rawLine.startsWith('"""', index)) {
+        multiQuote = '"""';
+        segment += '"""';
+        index += 2;
+        continue;
+      }
+      if (rawLine.startsWith("'''", index)) {
+        multiQuote = "'''";
+        segment += "'''";
+        index += 2;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        inSingleLine = char;
+        segment += char;
+        continue;
+      }
+      if (char === '#') break;
+      if (char === '[' || char === '{') depth += 1;
+      else if (char === ']' || char === '}') depth = Math.max(0, depth - 1);
+      segment += char;
+    }
+
+    if (multiQuote !== null) {
+      buffer += `${segment}\n`;
       continue;
     }
-    if (char === '"' || char === "'") inString = char;
-    else if (char === '#') return line.slice(0, index);
+    const piece = segment.trimEnd();
+    if (buffer === '') {
+      if (piece.trim() === '') continue;
+      buffer = piece;
+    } else if (piece.trim() !== '') {
+      buffer += buffer.endsWith('\n') ? piece : ` ${piece.trimStart()}`;
+    }
+    if (depth === 0 && buffer.trim() !== '') {
+      statements.push(buffer.trim());
+      buffer = '';
+    }
   }
-  return line;
+  if (buffer.trim() !== '') statements.push(buffer.trim());
+  return statements;
 }
 
 function splitTomlPath(path: string): string[] {
@@ -1467,11 +1583,7 @@ function parseTomlKey(raw: string): string {
   const key = raw.trim();
   if (!key) return '';
   if (key.startsWith('"') && key.endsWith('"')) {
-    try {
-      return String(JSON.parse(key));
-    } catch {
-      return key.slice(1, -1);
-    }
+    return decodeTomlBasicString(key.slice(1, -1), false);
   }
   if (key.startsWith("'") && key.endsWith("'")) return key.slice(1, -1);
   return key;
@@ -1495,14 +1607,20 @@ function ensurePath(root: Record<string, unknown>, path: string[]): Record<strin
 function parseTomlValue(raw: string): unknown {
   const value = raw.trim();
   if (!value) return '';
+  if (value.startsWith('"""')) {
+    const end = findMultilineStringEnd(value, '"""');
+    const inner = end >= 0 ? value.slice(3, end) : value.slice(3);
+    return decodeTomlBasicString(inner, true);
+  }
+  if (value.startsWith("'''")) {
+    const end = findMultilineStringEnd(value, "'''");
+    const inner = end >= 0 ? value.slice(3, end) : value.slice(3);
+    return inner.replace(/^\r?\n/u, '');
+  }
   if (value.startsWith('"')) {
     const end = findStringEnd(value, '"');
-    const literal = end >= 0 ? value.slice(0, end + 1) : value;
-    try {
-      return String(JSON.parse(literal));
-    } catch {
-      return literal.slice(1, -1);
-    }
+    const inner = end >= 0 ? value.slice(1, end) : value.slice(1);
+    return decodeTomlBasicString(inner, false);
   }
   if (value.startsWith("'")) {
     const end = findStringEnd(value, "'");
@@ -1542,13 +1660,83 @@ function createTomlObject(): Record<string, unknown> {
   return Object.create(null) as Record<string, unknown>;
 }
 
-function setOwnValue<T>(record: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(record, key, {
-    value,
-    enumerable: true,
-    configurable: true,
-    writable: true,
-  });
+function decodeTomlBasicString(raw: string, multiline: boolean): string {
+  const body = multiline ? raw.replace(/^\r?\n/u, '') : raw;
+  let out = '';
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index];
+    if (char !== '\\') {
+      out += char;
+      continue;
+    }
+    const next = body[index + 1];
+    if (next === undefined) {
+      out += '\\';
+      break;
+    }
+    if (multiline && (next === ' ' || next === '\t' || next === '\r' || next === '\n')) {
+      const match = /^[\t ]*\r?\n[\t\r\n ]*/u.exec(body.slice(index + 1));
+      if (match) {
+        index += match[0].length;
+        continue;
+      }
+    }
+    index += 1;
+    switch (next) {
+      case 'b': out += '\b'; break;
+      case 't': out += '\t'; break;
+      case 'n': out += '\n'; break;
+      case 'f': out += '\f'; break;
+      case 'r': out += '\r'; break;
+      case '"': out += '"'; break;
+      case '\\': out += '\\'; break;
+      case 'u': {
+        const hex = body.slice(index + 1, index + 5);
+        if (/^[0-9a-fA-F]{4}$/u.test(hex)) {
+          out += String.fromCodePoint(Number.parseInt(hex, 16));
+          index += 4;
+        } else {
+          out += '\\u';
+        }
+        break;
+      }
+      case 'U': {
+        const hex = body.slice(index + 1, index + 9);
+        if (/^[0-9a-fA-F]{8}$/u.test(hex)) {
+          const code = Number.parseInt(hex, 16);
+          out += code <= 0x10ffff ? String.fromCodePoint(code) : `\\U${hex}`;
+          index += 8;
+        } else {
+          out += '\\U';
+        }
+        break;
+      }
+      default:
+        out += next;
+    }
+  }
+  return out;
+}
+
+function findMultilineStringEnd(value: string, quote: '"""' | "'''", startAt = 0): number {
+  let escaped = false;
+  for (let index = startAt + 3; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote === '"""' && escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"""' && char === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (value.startsWith(quote, index)) {
+      if (value[index + 4] === quote[0] && value[index + 3] === quote[0]) return index + 2;
+      if (value[index + 3] === quote[0]) return index + 1;
+      return index;
+    }
+  }
+  return -1;
 }
 
 function findStringEnd(value: string, quote: '"' | "'"): number {
@@ -1580,6 +1768,18 @@ function findTopLevel(text: string, needle: string): number {
       else if (char === inString) inString = null;
       continue;
     }
+    if (text.startsWith('"""', index)) {
+      const end = findMultilineStringEnd(text, '"""', index);
+      if (end < 0) break;
+      index = end + 2;
+      continue;
+    }
+    if (text.startsWith("'''", index)) {
+      const end = findMultilineStringEnd(text, "'''", index);
+      if (end < 0) break;
+      index = end + 2;
+      continue;
+    }
     if (char === '"' || char === "'") {
       inString = char;
       continue;
@@ -1604,6 +1804,26 @@ function splitTopLevel(text: string, separator: string): string[] {
       if (inString === '"' && escaped) escaped = false;
       else if (inString === '"' && char === '\\') escaped = true;
       else if (char === inString) inString = null;
+      continue;
+    }
+    if (text.startsWith('"""', index)) {
+      const end = findMultilineStringEnd(text, '"""', index);
+      if (end < 0) {
+        current += text.slice(index);
+        break;
+      }
+      current += text.slice(index, end + 3);
+      index = end + 2;
+      continue;
+    }
+    if (text.startsWith("'''", index)) {
+      const end = findMultilineStringEnd(text, "'''", index);
+      if (end < 0) {
+        current += text.slice(index);
+        break;
+      }
+      current += text.slice(index, end + 3);
+      index = end + 2;
       continue;
     }
     if (char === '"' || char === "'") {
@@ -1675,7 +1895,7 @@ function parseJsonLoose(content: string, lang: string): unknown {
   }
   if (lang !== 'json') {
     try {
-      return yaml.load(content);
+      return yaml.load(content, { schema: YAML_SCHEMA });
     } catch {
       // fall through
     }
@@ -1691,18 +1911,9 @@ function looksLikeHtml(text: string): boolean {
   return /<(?:!doctype\s+html|html|head|body|pre|code|article|main)\b/iu.test(text);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function firstString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === 'string' && value.trim() !== '') return value.trim();
   }
   return undefined;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
 }

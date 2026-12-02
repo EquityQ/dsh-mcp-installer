@@ -75,6 +75,22 @@ export const configMessages: MessageCatalog = {
     zh: '服务器 "{name}" 的 {label}.{key} 必须是不超过 8192 字符的字符串',
     en: '{label}.{key} of server "{name}" must be a string of at most 8192 characters',
   },
+  'config.mapPatchInvalid': {
+    zh: '服务器 "{name}" 的 {label} 修改内容不合法：{detail}',
+    en: 'The {label} changes for server "{name}" are invalid: {detail}',
+  },
+  'config.mapPatchNotObject': {
+    zh: '修改补丁必须是对象',
+    en: 'mapPatch must be an object',
+  },
+  'config.mapPatchUnknownField': {
+    zh: '包含未知字段 "{key}"',
+    en: 'contains unknown field "{key}"',
+  },
+  'config.mapPatchKeyList': {
+    zh: '{field} 必须是字符串数组（最多 128 项）',
+    en: '{field} must be a string array (at most 128 items)',
+  },
   'config.stdioCommandMissing': {
     zh: '服务器 "{name}" 是 stdio 传输，必须提供 command',
     en: 'server "{name}" uses stdio transport and needs a command',
@@ -148,10 +164,6 @@ export const configMessages: MessageCatalog = {
   'config.conflictChanged': {
     zh: '配置文件已被其他程序修改（hash 不匹配），本次未写入。请刷新后重试。',
     en: 'The configuration file was changed by another program (hash mismatch) and nothing was written. Refresh and retry.',
-  },
-  'config.conflictChangedHash': {
-    zh: '。当前 hash：{hash}',
-    en: '. Current hash: {hash}',
   },
   'config.precheckYaml': {
     zh: '写入前校验失败：生成的 patch 不是合法的 YAML 序列，未写入。',

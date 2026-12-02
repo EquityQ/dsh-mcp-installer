@@ -7,6 +7,20 @@
  */
 export type Translate = (key: string) => string;
 
+const PASTE_PLACEHOLDER = JSON.stringify(
+  {
+    mcpServers: {
+      'my-server': {
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
+        env: { EXAMPLE_TOKEN: 'replace-me' },
+      },
+    },
+  },
+  null,
+  2,
+);
+
 const en: Record<string, string> = {
   nav: 'dsh-mcp-installer',
   title: 'dsh-mcp-installer',
@@ -21,20 +35,7 @@ const en: Record<string, string> = {
   loadingStatus: 'Reading the profile configuration…',
   statusError: 'Could not read the profile configuration',
   pasteTitle: '1. Paste a configuration',
-  pasteLabel: 'MCP configuration text (JSON / YAML / TOML / Markdown)',
-  pastePlaceholder: JSON.stringify(
-    {
-      mcpServers: {
-        'my-server': {
-          command: 'npx',
-          args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
-          env: { EXAMPLE_TOKEN: 'replace-me' },
-        },
-      },
-    },
-    null,
-    2,
-  ),
+  pastePlaceholder: PASTE_PLACEHOLDER,
   pasteHint:
     'Supported structures: mcpServers (Claude Desktop / Claude Code / Cursor), servers (VS Code), [mcp_servers.<name>] (Codex), plain YAML, and Markdown code blocks.',
   fileButton: 'Choose a file',
@@ -60,7 +61,6 @@ const en: Record<string, string> = {
   riskHigh: 'high risk',
   riskBlocked: 'unsupported',
   ack: 'I understand the risk and want to install this server',
-  ackRequired: 'confirmation required',
   unsupported: 'Cannot be installed as-is.',
   credentials: 'credentials',
   network: 'needs network access',
@@ -69,8 +69,6 @@ const en: Record<string, string> = {
   backToEdit: 'Back to edit',
   nothingSelected: 'Select at least one installable server.',
   doneTitle: 'Configuration written',
-  doneHint:
-    'The servers are written into the profile patch. Open a new session (or restart DSH) to load them; MCP tools appear as mcp__<serverName>__<toolName>. If this deployment runs HMR, the profile patch is also reloaded automatically.',
   installAnother: 'Install more',
   errorTitle: 'Something went wrong',
   retry: 'Back',
@@ -85,7 +83,6 @@ const en: Record<string, string> = {
   sourceWeb: 'web page',
   blockedHint: 'Some rows cannot be installed. Remove or convert them in the source, then parse again.',
   highRiskHint: 'Confirm every high-risk row before installing.',
-  targetRequired: 'Choose a server to install.',
   tabsInstalled: 'Installed',
   tabsInstall: 'Install new',
   refresh: 'Refresh',
@@ -107,7 +104,6 @@ const en: Record<string, string> = {
   layerHome: 'home patch',
   layerBundle: 'bundle layer',
   layerUnknown: 'unknown',
-  detailsTitle: 'Details',
   serverId: 'Loader id',
   edit: 'Edit',
   editTitle: 'Edit server',
@@ -284,6 +280,40 @@ const en: Record<string, string> = {
   layerCountsLabel: 'Rows per layer',
   fileHash: 'File hash',
   summaryBackups: '{n} backups',
+
+  // ── quick fixes ─────────────────────────────────────────────────────────
+  quickFixHttps: 'Switch to HTTPS',
+  quickFixPin: 'Pin version',
+  quickFixVersionPlaceholder: 'e.g. 1.2.3',
+  quickFixPinInvalid: 'Enter an exact semver like 1.2.3 (no ranges or tags).',
+
+  // ── installed filters ───────────────────────────────────────────────────
+  filterLayerAll: 'All layers',
+  filterStatusAll: 'All statuses',
+  filterStatusActive: 'Active only',
+  filterStatusInactive: 'Inactive only',
+  filterStatusDisabled: 'Disabled only',
+
+  // ── installed env / headers editing ─────────────────────────────────────
+  editMapHint:
+    'Existing keys keep their secret values on the Host unless you convert, replace, or remove them.',
+  editMapKeep: 'Keep current value',
+  editMapToEnv: 'Convert to !!js',
+  editMapReplace: 'Replace',
+  editMapRemove: 'Remove',
+  editMapUndo: 'Undo',
+  editMapAdded: 'Added entries',
+  editMapNewPlaceholder: 'New secret, placeholder, or !!js process.env.KEY',
+
+  // ── backup semantic diff ────────────────────────────────────────────────
+  backupDiffTitle: 'Preview restore changes',
+  backupDiffLoading: 'Comparing backup with current configuration…',
+  backupDiffAdded: 'Restored',
+  backupDiffRemoved: 'Removed',
+  backupDiffChanged: 'Changed',
+  backupDiffUnchanged: '{n} server(s) unchanged',
+  backupDiffEmpty: 'No server differences compared to the current file.',
+  backupDiffConfirm: 'Confirm restore',
 };
 
 const zh: Record<string, string> = {
@@ -300,20 +330,7 @@ const zh: Record<string, string> = {
   loadingStatus: '正在读取 profile 配置…',
   statusError: '读取 profile 配置失败',
   pasteTitle: '1. 粘贴配置',
-  pasteLabel: 'MCP 配置文本（JSON / YAML / TOML / Markdown）',
-  pastePlaceholder: JSON.stringify(
-    {
-      mcpServers: {
-        'my-server': {
-          command: 'npx',
-          args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
-          env: { EXAMPLE_TOKEN: 'replace-me' },
-        },
-      },
-    },
-    null,
-    2,
-  ),
+  pastePlaceholder: PASTE_PLACEHOLDER,
   pasteHint:
     '支持的结构：mcpServers（Claude Desktop / Claude Code / Cursor）、servers（VS Code）、[mcp_servers.<name>]（Codex）、普通 YAML，以及 Markdown 代码块。',
   fileButton: '选择文件',
@@ -339,7 +356,6 @@ const zh: Record<string, string> = {
   riskHigh: '高风险',
   riskBlocked: '不支持',
   ack: '我已了解风险，确认安装该服务器',
-  ackRequired: '需勾选确认',
   unsupported: '无法按当前配置安装。',
   credentials: '凭证',
   network: '需要网络访问',
@@ -348,8 +364,6 @@ const zh: Record<string, string> = {
   backToEdit: '返回修改',
   nothingSelected: '请至少选择一个可安装的服务器。',
   doneTitle: '配置已写入',
-  doneHint:
-    '服务器已写入 profile patch。新建会话（或重启 DSH）后加载；MCP 工具以 mcp__<serverName>__<toolName> 的形式出现。若当前部署启用了 HMR，profile patch 的变更也会被自动重载。',
   installAnother: '再安装一个',
   errorTitle: '出错了',
   retry: '返回',
@@ -364,7 +378,6 @@ const zh: Record<string, string> = {
   sourceWeb: '网页',
   blockedHint: '存在无法安装的条目：请返回来源修改后重新解析。',
   highRiskHint: '高风险条目需要逐项勾选确认后才能安装。',
-  targetRequired: '请选择要安装的服务器。',
   tabsInstalled: '已安装',
   tabsInstall: '安装新服务器',
   refresh: '刷新',
@@ -386,7 +399,6 @@ const zh: Record<string, string> = {
   layerHome: 'home patch',
   layerBundle: 'bundle 层',
   layerUnknown: '未知',
-  detailsTitle: '详细信息',
   serverId: 'Loader ID',
   edit: '编辑',
   editTitle: '编辑服务器',
@@ -561,6 +573,39 @@ const zh: Record<string, string> = {
   layerCountsLabel: '各层行数',
   fileHash: '文件哈希',
   summaryBackups: '{n} 份备份',
+
+  // ── 一键修复 ────────────────────────────────────────────────────────────
+  quickFixHttps: '改用 HTTPS',
+  quickFixPin: '锁定版本',
+  quickFixVersionPlaceholder: '如 1.2.3',
+  quickFixPinInvalid: '请填写精确版本号（如 1.2.3，不支持范围或 latest）。',
+
+  // ── 已安装筛选 ──────────────────────────────────────────────────────────
+  filterLayerAll: '全部层级',
+  filterStatusAll: '全部状态',
+  filterStatusActive: '仅已激活',
+  filterStatusInactive: '仅未激活',
+  filterStatusDisabled: '仅已禁用',
+
+  // ── 已安装 env / headers 编辑 ───────────────────────────────────────────
+  editMapHint: '已有条目默认在 Host 原样保留；也可按条转为 !!js、替换值或标记删除。',
+  editMapKeep: '保留当前值',
+  editMapToEnv: '转为 !!js',
+  editMapReplace: '替换值',
+  editMapRemove: '删除',
+  editMapUndo: '撤销',
+  editMapAdded: '新增条目',
+  editMapNewPlaceholder: '新值、占位符或 !!js process.env.KEY',
+
+  // ── 备份语义差异预览 ────────────────────────────────────────────────────
+  backupDiffTitle: '确认回滚变更',
+  backupDiffLoading: '正在对比备份与当前配置的差异…',
+  backupDiffAdded: '将恢复新增',
+  backupDiffRemoved: '将被移除',
+  backupDiffChanged: '配置变化',
+  backupDiffUnchanged: '{n} 个服务器无变化',
+  backupDiffEmpty: '与当前配置相比，服务器列表没有语义变化。',
+  backupDiffConfirm: '确认回滚',
 };
 
 export const dictionaries = { en, zh };

@@ -19,11 +19,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  acknowledgementToken,
+  assessSpec,
   BACKUP_KEEP,
   catalogKeys,
   composePatch,
   createTranslator,
   deleteProfileServer,
+  diffBackup,
   exportRedacted,
   installIntoProfile,
   listBackups,
@@ -31,6 +34,7 @@ import {
   readBackups,
   readInstalledServers,
   readProfileStatus,
+  readServerSecrets,
   renderInsertBlock,
   restoreBackup,
   scanPatchText,
@@ -947,6 +951,610 @@ test('deleting the last row still leaves the `- insert: []` marker', async () =>
     assert.match(text, /- insert: \[\]/u);
     assert.match(text, /# keep this profile comment\./u);
     assert.deepEqual(scanPatchText(text).servers, []);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+// ── spec validation, CRUD, and layer attribution ────────────────────────────
+
+test('validateSpec rejects unknown fields and bad names', () => {
+  assert.throws(() =>
+    validateSpec({ name: 'ok', transport: 'stdio', command: 'node', source: 'paste', extra: 1 }),
+  );
+  assert.throws(() =>
+    validateSpec({ name: 'bad name!', transport: 'stdio', command: 'node', source: 'paste' }),
+  );
+  assert.throws(() => validateSpec({ name: 'x', transport: 'stdio', source: 'paste' }));
+});
+
+test('validateSpec preserves special env and header keys', () => {
+  const spec = validateSpec({
+    name: 'special-keys',
+    transport: 'stdio',
+    command: 'node',
+    env: JSON.parse('{"__proto__":"env-value"}'),
+    headers: JSON.parse('{"__proto__":"header-value"}'),
+    source: 'paste',
+  });
+  assert.equal(Object.hasOwn(spec.env, '__proto__'), true);
+  assert.equal(spec.env.__proto__, 'env-value');
+  assert.equal(Object.hasOwn(spec.headers, '__proto__'), true);
+  assert.equal(spec.headers.__proto__, 'header-value');
+});
+
+test('install rejects conflicts from other composed Loader layers', async () => {
+  const profile = makeProfile();
+  try {
+    profile.ctx.entries.push({
+      options: {
+        id: 'mcp-remote',
+        name: MCP,
+        config: { serverName: 'remote', transport: 'stdio', command: 'node' },
+      },
+    });
+    const result = await installIntoProfile(
+      profile.ctx,
+      [{ name: 'remote', transport: 'stdio', command: 'node', source: 'paste' }],
+      [],
+    );
+    assert.equal(result.ok, false);
+    assert.match(result.message, /服务器名 "remote" 已存在/);
+    assert.equal(existsSync(profile.patchPath), false);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('renders and scans MCP rows without disturbing an existing patch', () => {
+  const existing = `# user patch
+- id: ui-chat
+  name: "@deepseek-ai/dsh-client-ui-chat"
+  config:
+    transcriptView: standard
+- insert:
+    - id: mcp-existing
+      name: "${MCP}"
+      config:
+        serverName: existing
+        transport: stdio
+        command: node
+        args: []
+        env:
+          TOKEN: !!js process.env.TOKEN
+`;
+  const before = scanPatchText(existing);
+  assert.equal(before.ok, true);
+  assert.deepEqual(before.servers, [{ id: 'mcp-existing', serverName: 'existing' }]);
+
+  const block = renderInsertBlock(
+    [
+      {
+        name: 'filesystem',
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-filesystem'],
+        env: { ALLOWED_DIRS: 'C:\\work' },
+        source: 'paste',
+      },
+      {
+        name: 'docs',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: 'Bearer token' },
+        source: 'web',
+      },
+    ],
+    new Date('2026-01-01T00:00:00.000Z'),
+  );
+  const next = composePatch(existing, block);
+  const after = scanPatchText(next);
+  assert.equal(after.ok, true);
+  assert.deepEqual(
+    after.servers.map((server) => server.serverName).sort(),
+    ['docs', 'existing', 'filesystem'],
+  );
+  assert.ok(after.ids.has('mcp-filesystem'));
+  assert.ok(after.ids.has('mcp-docs'));
+  assert.match(next, /ui-chat/);
+  assert.match(next, /!!js process\.env\.TOKEN/);
+});
+
+test('updates and deletes a profile MCP row while preserving unrelated YAML and secrets', async () => {
+  const original = `# Keep this profile comment.
+- insert:
+    - id: mcp-crud
+      name: "${MCP}"
+      config:
+        serverName: crud
+        transport: stdio
+        command: node
+        args: ["server.js"]
+        env:
+          TOKEN: !!js process.env.MCP_TOKEN
+- id: ui-chat
+  name: "@deepseek-ai/dsh-client-ui-chat"
+  config:
+    transcriptView: standard
+`;
+  const profile = makeProfile(original);
+  try {
+    const highRisk = await updateProfileServer(
+      profile.ctx,
+      'mcp-crud',
+      'crud',
+      { name: 'crud', transport: 'stdio', command: 'untrusted-mcp', source: 'paste' },
+      [],
+    );
+    assert.equal(highRisk.ok, false);
+    assert.equal(highRisk.acknowledgementRequired, true);
+    assert.equal(profile.read(), original);
+
+    const update = await updateProfileServer(
+      profile.ctx,
+      'mcp-crud',
+      'crud',
+      { name: 'crud', transport: 'stdio', command: 'node', args: ['new-server.js'], source: 'paste' },
+      [],
+    );
+    assert.equal(update.ok, true, update.message);
+    const updated = profile.read();
+    assert.match(updated, /# Keep this profile comment\./);
+    assert.match(updated, /transcriptView: standard/);
+    assert.match(updated, /args:\n\s+- new-server\.js/);
+    assert.match(updated, /TOKEN: !!js process\.env\.MCP_TOKEN/);
+    assert.deepEqual(scanPatchText(updated).servers, [{ id: 'mcp-crud', serverName: 'crud' }]);
+
+    const remove = await deleteProfileServer(profile.ctx, 'mcp-crud', 'crud');
+    assert.equal(remove.ok, true, remove.message);
+    const afterDelete = profile.read();
+    assert.doesNotMatch(afterDelete, /serverName: crud/);
+    assert.match(afterDelete, /# Keep this profile comment\./);
+    assert.match(afterDelete, /transcriptView: standard/);
+    assert.match(afterDelete, /- insert: \[\]/);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('CRUD refuses inherited, stale, duplicated and malformed profile targets', async () => {
+  const profile = makeProfile('- id: unrelated\n  name: other\n');
+  try {
+    profile.ctx.entries.push({
+      options: { id: 'mcp-home', name: MCP, config: { serverName: 'home' } },
+    });
+    const inherited = await deleteProfileServer(profile.ctx, 'mcp-home', 'home');
+    assert.equal(inherited.ok, false);
+    assert.match(inherited.message, /home 或 bundle/);
+
+    writeFileSync(
+      profile.patchPath,
+      `- insert:\n    - id: mcp-dup\n      name: "${MCP}"\n      config: { serverName: dup, transport: stdio, command: node }\n    - id: mcp-dup\n      name: "${MCP}"\n      config: { serverName: dup, transport: stdio, command: node }\n`,
+    );
+    const duplicate = await deleteProfileServer(profile.ctx, 'mcp-dup', 'dup');
+    assert.equal(duplicate.ok, false);
+    assert.match(duplicate.message, /重复或已变化/);
+
+    writeFileSync(profile.patchPath, '- insert: [invalid\n');
+    const malformed = await deleteProfileServer(profile.ctx, 'mcp-home', 'home');
+    assert.equal(malformed.ok, false);
+    assert.match(malformed.message, /格式无效/);
+
+    writeFileSync(
+      profile.patchPath,
+      `- id: mcp-override\n  name: "${MCP}"\n  config: { serverName: override, transport: stdio, command: node }\n`,
+    );
+    const override = await deleteProfileServer(profile.ctx, 'mcp-override', 'override');
+    assert.equal(override.ok, false);
+    assert.match(override.message, /找不到/);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('lists live MCP servers with layers, state and registered tools', () => {
+  const profile = makeProfile(
+    `- insert:
+    - id: mcp-a
+      name: "${MCP}"
+      config:
+        serverName: a
+        transport: stdio
+        command: node
+        args: ["x.js"]
+        env:
+          TOKEN: secret
+`,
+  );
+  try {
+    writeFileSync(
+      profile.homePatch,
+      `- insert:
+    - id: mcp-b
+      name: "${MCP}"
+      config:
+        serverName: b
+        transport: streamable-http
+        url: https://example.com/mcp
+        headers:
+          Authorization: Bearer token
+`,
+    );
+    profile.ctx.entries.push(
+      {
+        options: {
+          id: 'mcp-a',
+          name: MCP,
+          config: {
+            serverName: 'a',
+            transport: 'stdio',
+            command: 'node',
+            args: ['x.js'],
+            env: { TOKEN: 'secret' },
+          },
+        },
+        fiber: { state: 2 },
+      },
+      {
+        options: {
+          id: 'mcp-b',
+          name: MCP,
+          config: {
+            serverName: 'b',
+            transport: 'streamable-http',
+            url: 'https://example.com/mcp',
+            headers: { Authorization: 'Bearer token' },
+          },
+        },
+        fiber: { state: 1 },
+      },
+      { options: { id: 'other', name: 'some-other-plugin' } },
+    );
+    const originalGet = profile.ctx.get;
+    profile.ctx.get = (name) => {
+      if (name === 'tools') {
+        return {
+          schemas: () => [
+            { name: 'mcp__a__ping' },
+            { name: 'mcp__a__echo' },
+            { name: 'other_tool' },
+          ],
+        };
+      }
+      return originalGet(name);
+    };
+
+    const result = readInstalledServers(profile.ctx);
+    assert.equal(result.ok, true);
+    assert.equal(result.file, profile.patchPath);
+    assert.equal(result.homeFile, profile.homePatch);
+    assert.equal(result.toolsAvailable, true);
+    assert.deepEqual(result.servers.map((server) => server.serverName), ['a', 'b']);
+
+    const a = result.servers[0];
+    assert.equal(a.layer, 'profile');
+    assert.equal(a.active, true);
+    assert.equal(a.command, 'node');
+    assert.deepEqual(a.args, ['x.js']);
+    assert.deepEqual(a.envKeys, ['TOKEN']);
+    assert.equal(a.toolCount, 2);
+    assert.deepEqual(a.tools, ['mcp__a__echo', 'mcp__a__ping']);
+    assert.equal(a.editable, true);
+
+    const b = result.servers[1];
+    assert.equal(b.layer, 'home');
+    assert.equal(b.active, false);
+    assert.equal(b.url, 'https://example.com/mcp');
+    assert.deepEqual(b.headerKeys, ['Authorization']);
+    assert.equal(b.toolCount, 0);
+    assert.equal(b.editable, false);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+// ── adversarial safety gate checks ──────────────────────────────────────────
+
+test('safety gate: blocked, unacknowledged high-risk, malformed, and foreign rows cannot bypass', async () => {
+  const STRATEGIES = ['fail', 'skip', 'overwrite'];
+  const BLOCKED = [
+    { name: 'b1', transport: 'sse', url: 'https://x.test/sse', source: 'paste' },
+    { name: 'b2', transport: 'stdio', source: 'paste' },
+    { name: 'b3', transport: 'streamable-http', source: 'paste' },
+    { name: 'bad name!', transport: 'stdio', command: 'node', source: 'paste' },
+  ];
+  const HIGH = [
+    { name: 'h1', transport: 'stdio', command: 'bash', args: ['-c', 'rm -rf /'], source: 'paste' },
+    { name: 'h2', transport: 'stdio', command: 'docker', args: ['run', '--privileged', 'img'], source: 'paste' },
+    { name: 'h3', transport: 'stdio', command: 'unknown-runner', source: 'paste' },
+  ];
+
+  for (const spec of BLOCKED) {
+    const risk = assessSpec(spec);
+    assert.equal(risk.level, 'blocked');
+    assert.equal(risk.installable, false);
+  }
+  for (const spec of HIGH) {
+    const risk = assessSpec(spec);
+    assert.equal(risk.level, 'high');
+    assert.equal(risk.installable, true);
+    assert.equal(risk.requiresAcknowledgement, true);
+  }
+
+  const SEED = `- insert:
+    - id: mcp-existing
+      name: "${MCP}"
+      config:
+        serverName: existing
+        transport: stdio
+        command: node
+`;
+  const profile = makeProfile(SEED);
+  try {
+    for (const strategy of STRATEGIES) {
+      for (const spec of BLOCKED) {
+        const result = await installIntoProfile(profile.ctx, [spec], [spec.name], strategy);
+        assert.equal(result.ok, false, `blocked ${spec.name} under ${strategy}`);
+      }
+      for (const spec of HIGH) {
+        const unacked = await installIntoProfile(profile.ctx, [spec], [], strategy);
+        assert.equal(unacked.ok, false, `unacked ${spec.name} under ${strategy}`);
+        const wrongName = await installIntoProfile(profile.ctx, [spec], ['some-other-name'], strategy);
+        assert.equal(wrongName.ok, false, `foreign ack ${spec.name} under ${strategy}`);
+      }
+    }
+    assert.equal(profile.read(), SEED);
+
+    const stringAck = await installIntoProfile(profile.ctx, [HIGH[2]], 'h3', 'skip');
+    assert.equal(stringAck.ok, false);
+
+    const bogusStrategy = await installIntoProfile(
+      profile.ctx,
+      [PASTE_SPEC('existing')],
+      [],
+      'i-am-not-a-strategy',
+    );
+    assert.equal(bogusStrategy.ok, false);
+
+    const extraField = await installIntoProfile(
+      profile.ctx,
+      [{ ...PASTE_SPEC('x1'), autoApprove: true }],
+      [],
+      'skip',
+    );
+    assert.equal(extraField.ok, false);
+
+    const acked = await installIntoProfile(profile.ctx, [HIGH[1]], [acknowledgementToken(HIGH[1])], 'skip');
+    assert.equal(acked.ok, true, acked.error ?? '');
+    assert.match(profile.read(), /--privileged/u);
+
+    // Content-bound confirmation refuses both bare names and tampered commands/args.
+    const bareNameOnly = await installIntoProfile(profile.ctx, [HIGH[2]], [HIGH[2].name], 'skip');
+    assert.equal(bareNameOnly.ok, false);
+    const mutatedHigh = { ...HIGH[2], args: ['--tampered'] };
+    const staleToken = await installIntoProfile(
+      profile.ctx,
+      [mutatedHigh],
+      [acknowledgementToken(HIGH[2])],
+      'skip',
+    );
+    assert.equal(staleToken.ok, false);
+
+    const pollution = await installIntoProfile(
+      profile.ctx,
+      [
+        {
+          name: 'safe-env',
+          transport: 'stdio',
+          command: 'node',
+          env: JSON.parse('{"__proto__":"polluted","constructor":"polluted2"}'),
+          source: 'paste',
+        },
+      ],
+      [],
+      'skip',
+    );
+    assert.equal(pollution.ok, true, pollution.error ?? '');
+    assert.equal(({}).polluted, undefined);
+    assert.match(profile.read(), /polluted/u);
+
+    assert.equal((await toggleProfileServer(profile.ctx, 'mcp-not-here', 'not-here', true)).ok, false);
+    assert.equal(
+      (await updateProfileServer(profile.ctx, 'mcp-not-here', 'not-here', PASTE_SPEC('not-here'), [])).ok,
+      false,
+    );
+    assert.equal(
+      (await updateProfileServer(profile.ctx, 'mcp-existing', 'existing', PASTE_SPEC('renamed'), [])).ok,
+      false,
+    );
+
+    const backups = listBackups(profile.patchPath);
+    assert.equal(backups.length >= 2, true);
+    assert.equal(readFileSync(backups[backups.length - 1].path, 'utf8'), SEED);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('install overwrite preserves !!js YAML tags', async () => {
+  const SEED = `- insert:
+    - id: mcp-gh
+      name: "${MCP}"
+      config:
+        serverName: gh
+        transport: stdio
+        command: npx
+        args: ["-y", "old"]
+`;
+  const profile = makeProfile(SEED);
+  try {
+    const res = await installIntoProfile(
+      profile.ctx,
+      [
+        {
+          name: 'gh',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@acme/gh@1.0.0'],
+          env: { GITHUB_TOKEN: '!!js process.env.GH_TOK' },
+          source: 'paste',
+        },
+      ],
+      [],
+      'overwrite',
+    );
+    assert.equal(res.ok, true, res.message);
+    const written = profile.read();
+    assert.match(written, /GITHUB_TOKEN:\s*!!js process\.env\.GH_TOK/u);
+    assert.doesNotMatch(written, /"!!js process\.env\.GH_TOK"/u);
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('updateProfileServer supports mapPatch (add, replace, remove, toEnv) and ack token round-trip', async () => {
+  const SEED = `- insert:
+    - id: mcp-api
+      name: "${MCP}"
+      config:
+        serverName: api
+        transport: stdio
+        command: node
+        args: ["srv.js"]
+        env:
+          KEEP_ME: "still-here"
+          PROMOTE_ME: "\${PROMOTED_ENV}"
+          DROP_ME: "old-val"
+`;
+  const profile = makeProfile(SEED);
+  try {
+    // High-risk command update returns content-bound acknowledgementToken.
+    const high = await updateProfileServer(
+      profile.ctx,
+      'mcp-api',
+      'api',
+      { name: 'api', transport: 'stdio', command: 'mystery-bin', source: 'paste' },
+      [],
+    );
+    assert.equal(high.ok, false);
+    assert.equal(high.acknowledgementRequired, true);
+    assert.ok(typeof high.acknowledgementToken === 'string' && high.acknowledgementToken.startsWith('api:'));
+
+    // Passing a bare server name does not bypass the high-risk gate.
+    const bare = await updateProfileServer(
+      profile.ctx,
+      'mcp-api',
+      'api',
+      { name: 'api', transport: 'stdio', command: 'mystery-bin', source: 'paste' },
+      ['api'],
+    );
+    assert.equal(bare.ok, false);
+
+    // Passing the Host-issued token succeeds, while mutating command invalidates it.
+    const changedCmd = await updateProfileServer(
+      profile.ctx,
+      'mcp-api',
+      'api',
+      { name: 'api', transport: 'stdio', command: 'other-mystery', source: 'paste' },
+      [high.acknowledgementToken],
+    );
+    assert.equal(changedCmd.ok, false);
+
+    // Invalid mapPatch is refused cleanly.
+    const badPatch = await updateProfileServer(
+      profile.ctx,
+      'mcp-api',
+      'api',
+      { name: 'api', transport: 'stdio', command: 'node', args: ['srv.js'], source: 'paste' },
+      [],
+      undefined,
+      undefined,
+      { bogus: [] },
+    );
+    assert.equal(badPatch.ok, false);
+
+    // Apply mapPatch: keep KEEP_ME, promote PROMOTE_ME to !!js, remove DROP_ME, add NEW_EXPR + NEW_PLAIN.
+    const ok = await updateProfileServer(
+      profile.ctx,
+      'mcp-api',
+      'api',
+      { name: 'api', transport: 'stdio', command: 'node', args: ['srv2.js'], source: 'paste' },
+      [],
+      undefined,
+      undefined,
+      {
+        remove: ['DROP_ME'],
+        toEnv: ['PROMOTE_ME'],
+        set: { NEW_EXPR: '!!js process.env.FRESH_SECRET', NEW_PLAIN: 'hello' },
+      },
+    );
+    assert.equal(ok.ok, true, ok.message);
+    const updated = profile.read();
+    assert.match(updated, /KEEP_ME:\s*still-here/u);
+    assert.match(updated, /PROMOTE_ME:\s*!!js process\.env\.PROMOTED_ENV/u);
+    assert.match(updated, /NEW_EXPR:\s*!!js process\.env\.FRESH_SECRET/u);
+    assert.match(updated, /NEW_PLAIN:\s*hello/u);
+    assert.doesNotMatch(updated, /DROP_ME/);
+
+    const secrets = readServerSecrets(profile.ctx, 'mcp-api', 'api');
+    assert.deepEqual(secrets?.env, {
+      KEEP_ME: 'still-here',
+      PROMOTE_ME: '!!js process.env.PROMOTED_ENV',
+      NEW_EXPR: '!!js process.env.FRESH_SECRET',
+      NEW_PLAIN: 'hello',
+    });
+  } finally {
+    profile.cleanup();
+  }
+});
+
+test('diffBackup computes semantic server diffs without exposing secret values', async () => {
+  const SEED = `- insert:
+    - id: mcp-one
+      name: "${MCP}"
+      config:
+        serverName: one
+        transport: stdio
+        command: node
+        env:
+          SECRET_ONE: "do-not-leak-one"
+    - id: mcp-two
+      name: "${MCP}"
+      config:
+        serverName: two
+        transport: stdio
+        command: node
+        args: ["v1.js"]
+`;
+  const profile = makeProfile(SEED);
+  try {
+    await installIntoProfile(profile.ctx, [PASTE_SPEC('three')], []);
+    await deleteProfileServer(profile.ctx, 'mcp-one', 'one');
+    await updateProfileServer(
+      profile.ctx,
+      'mcp-two',
+      'two',
+      { name: 'two', transport: 'stdio', command: 'node', args: ['v2.js'], source: 'paste' },
+      [],
+    );
+    const backups = listBackups(profile.patchPath);
+    const oldest = backups[backups.length - 1];
+    const diff = diffBackup(profile.ctx, oldest.name);
+    assert.equal(diff.ok, true, diff.message ?? '');
+    assert.deepEqual(diff.added, ['one']);
+    assert.deepEqual(diff.removed, ['three']);
+    assert.deepEqual(diff.changed, ['two']);
+    assert.equal(diff.unchanged, 0);
+    assert.doesNotMatch(JSON.stringify(diff), /do-not-leak-one/);
+
+    const latest = backups[0];
+    const latestDiff = diffBackup(profile.ctx, latest.name);
+    assert.equal(latestDiff.ok, true);
+    assert.deepEqual(latestDiff.added, []);
+    assert.deepEqual(latestDiff.removed, []);
+    assert.deepEqual(latestDiff.changed, ['two']);
+    assert.equal(latestDiff.unchanged, 1);
+    assert.equal(diffBackup(profile.ctx, '../evil').ok, false);
   } finally {
     profile.cleanup();
   }

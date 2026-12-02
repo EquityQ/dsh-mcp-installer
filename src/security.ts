@@ -22,6 +22,13 @@ import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import { createTranslator } from './i18n/index.js';
 import type { Translator } from './i18n/types.js';
+import {
+  CREDENTIAL_KEY_RE,
+  SERVER_NAME_RE,
+  looksLikePlaceholder,
+  looksLikeSecretValue,
+  setOwnValue,
+} from './shared.js';
 import { JS_EXPRESSION_PREFIX } from './types.js';
 import type { McpServerSpec, RiskAssessment, RiskFinding, RiskLevel } from './types.js';
 
@@ -171,8 +178,6 @@ const DANGEROUS_PATTERNS: Array<{ pattern: RegExp; code: string }> = [
   },
 ];
 
-const CREDENTIAL_KEY_RE = /(?:key|token|secret|password|passwd|credential|auth)/i;
-
 /** A finding before it is localized: the stable code plus its catalog params. */
 interface FindingSpec {
   code: string;
@@ -285,7 +290,7 @@ export function assessSpec(
     if (CREDENTIAL_KEY_RE.test(key)) credentialKeys.push(key);
   }
   for (const key of Object.keys(headers)) {
-    if (CREDENTIAL_KEY_RE.test(key) || /authorization/i.test(key)) credentialKeys.push(key);
+    if (CREDENTIAL_KEY_RE.test(key)) credentialKeys.push(key);
   }
   credentialKeys = [...new Set(credentialKeys)];
   if (credentialKeys.length > 0) {
@@ -322,7 +327,7 @@ export function assessSpec(
   }
 
   // 5) Server name sanity (parser already normalizes, install re-validates).
-  if (!/^[A-Za-z0-9_-]{1,32}$/.test(spec.name)) {
+  if (!SERVER_NAME_RE.test(spec.name)) {
     raise('blocked', 'security.invalidServerName', { name: spec.name });
   }
 
@@ -346,12 +351,7 @@ export function assessSpecs(
 ): Record<string, RiskAssessment> {
   const out: Record<string, RiskAssessment> = {};
   for (const spec of specs) {
-    Object.defineProperty(out, spec.name, {
-      value: assessSpec(spec, t),
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    setOwnValue(out, spec.name, assessSpec(spec, t));
   }
   return out;
 }
@@ -588,78 +588,6 @@ function isPinnedVersion(version: string | undefined): boolean {
   if (value === '') return false;
   if (value === 'latest' || value === 'next' || value === '*' || value === 'x') return false;
   return /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value);
-}
-
-// ── value-shape heuristics (credentials wizard) ───────────────────────────
-
-/** Well-known credential prefixes; each is long enough to rule out prose. */
-const SECRET_VALUE_PATTERNS: RegExp[] = [
-  /^sk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{16,}$/,
-  /^(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}$/,
-  /^github_pat_[A-Za-z0-9_]{20,}$/,
-  /^xox[baprs]-[A-Za-z0-9-]{10,}$/,
-  /^(?:AKIA|ASIA)[A-Z0-9]{16}$/,
-  /^ey[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/,
-  /^Bearer\s+[A-Za-z0-9._~+/=-]{20,}$/i,
-];
-
-/** Does this env/header value look like a live credential rather than a literal? */
-function looksLikeSecretValue(value: string): boolean {
-  if (value === '') return false;
-  for (const pattern of SECRET_VALUE_PATTERNS) {
-    if (pattern.test(value)) return true;
-  }
-  return looksLikeRandomToken(value);
-}
-
-/**
- * A long, high-entropy string: length ≥ 32, at least two character classes and
- * ≥ 3.5 bits/char. URLs and Windows paths are excluded so ordinary configuration
- * values are not reported as credentials.
- */
-function looksLikeRandomToken(value: string): boolean {
-  if (value.length < 32) return false;
-  if (/\s/.test(value)) return false;
-  if (/:\/\//.test(value) || /^[A-Za-z]:[\\/]/.test(value) || value.includes('\\')) return false;
-  let classes = 0;
-  if (/[a-z]/.test(value)) classes += 1;
-  if (/[A-Z]/.test(value)) classes += 1;
-  if (/[0-9]/.test(value)) classes += 1;
-  if (classes < 2) return false;
-  return shannonEntropy(value) >= 3.5;
-}
-
-/** Shannon entropy in bits per character. */
-function shannonEntropy(value: string): number {
-  const counts = new Map<string, number>();
-  for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1);
-  let entropy = 0;
-  for (const count of counts.values()) {
-    const probability = count / value.length;
-    entropy -= probability * Math.log2(probability);
-  }
-  return entropy;
-}
-
-/** Does this env/header value still hold a placeholder instead of a real value? */
-function looksLikePlaceholder(value: string): boolean {
-  const text = value.trim();
-  if (text === '') return false;
-  // Shell / PowerShell / cmd / VS Code expansions.
-  if (/\$\{[A-Za-z_][A-Za-z0-9_.-]*\}/.test(text)) return true;
-  if (/\$env:[A-Za-z_][A-Za-z0-9_]*/i.test(text)) return true;
-  if (/^%[A-Za-z_][A-Za-z0-9_]*%$/.test(text)) return true;
-  // A bare `$VAR` reference is just as unresolved as `${VAR}`.
-  if (/(?:^|[^\\])\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) return true;
-  // Documentation placeholders.
-  if (/^<[^<>]{2,}>$/.test(text)) return true;
-  const lower = text.toLowerCase();
-  if (/^(?:your|my)[_-][a-z0-9_-]+$/.test(lower)) return true;
-  if (/^replace[-_ ]?me$/.test(lower)) return true;
-  if (/^change[-_ ]?me$/.test(lower)) return true;
-  if (/^x{3,}$/.test(lower)) return true;
-  if (lower === 'todo' || lower === 'tbd' || lower === 'placeholder') return true;
-  return false;
 }
 
 // ── small helpers ─────────────────────────────────────────────────────────

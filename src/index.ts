@@ -2,18 +2,19 @@
  * Host half of the MCP installer.
  *
  * Registers same-origin HTTP routes on the Web carrier:
- *   POST /_dsh/mcp-installer/parse     { raw, type: 'text' | 'url' }
- *   POST /_dsh/mcp-installer/assess    { specs }             re-run the safety review
- *   POST /_dsh/mcp-installer/install   { specs, acknowledged, strategy, expectHash }
- *   POST /_dsh/mcp-installer/update    { id, serverName, spec, acknowledged }
- *   POST /_dsh/mcp-installer/delete    { id, serverName }
- *   POST /_dsh/mcp-installer/toggle    { id, serverName, disabled }
- *   POST /_dsh/mcp-installer/diagnose  { spec, timeoutMs }   live connection probe
- *   POST /_dsh/mcp-installer/restore   { name, expectHash }
- *   POST /_dsh/mcp-installer/export    —                       redacted portable bundle
- *   GET  /_dsh/mcp-installer/status    current profile target + existing servers
- *   GET  /_dsh/mcp-installer/servers   every composed MCP server + tools
- *   GET  /_dsh/mcp-installer/backups   timestamped backups of the patch
+ *   POST /_dsh/mcp-installer/parse       { raw, type: 'text' | 'url' }
+ *   POST /_dsh/mcp-installer/assess      { specs }             re-run the safety review
+ *   POST /_dsh/mcp-installer/install     { specs, acknowledged, strategy, expectHash }
+ *   POST /_dsh/mcp-installer/update      { id, serverName, spec, acknowledged, expectHash, mapPatch }
+ *   POST /_dsh/mcp-installer/delete      { id, serverName, expectHash }
+ *   POST /_dsh/mcp-installer/toggle      { id, serverName, disabled, expectHash }
+ *   POST /_dsh/mcp-installer/diagnose    { spec, timeoutMs, installed? } live connection probe
+ *   POST /_dsh/mcp-installer/backup-diff { name }              semantic backup diff preview
+ *   POST /_dsh/mcp-installer/restore     { name, expectHash }
+ *   POST /_dsh/mcp-installer/export      —                     redacted portable bundle
+ *   GET  /_dsh/mcp-installer/status      current profile target + existing servers
+ *   GET  /_dsh/mcp-installer/servers     every composed MCP server + tools
+ *   GET  /_dsh/mcp-installer/backups     timestamped backups of the patch
  *
  * Design rules:
  *  - Every route goes through `route()`, so authentication, method checking,
@@ -30,13 +31,16 @@ import type { Translator } from './i18n/types.js';
 import { diagnoseSpec } from './diagnose.js';
 import { parseSourceText, parseUrlSource } from './parse.js';
 import { assessSpecs } from './security.js';
+import { errorMessage, isRecord, setOwnValue } from './shared.js';
 import {
   deleteProfileServer,
+  diffBackup,
   exportRedacted,
   installIntoProfile,
   readBackups,
   readInstalledServers,
   readProfileStatus,
+  readServerSecrets,
   restoreBackup,
   toggleProfileServer,
   updateProfileServer,
@@ -49,7 +53,6 @@ import type {
   InstallResponse,
   InvalidSpec,
   McpServerSpec,
-  ParseErrorResponse,
   ParseResponse,
   StatusResponse,
 } from './types.js';
@@ -98,6 +101,7 @@ export function apply(ctx: HostContext): void {
     { path: 'delete', options: { methods: ['POST'], body: 'json', handle: handleDelete } },
     { path: 'toggle', options: { methods: ['POST'], body: 'json', handle: handleToggle } },
     { path: 'diagnose', options: { methods: ['POST'], body: 'json', handle: handleDiagnose, status: alwaysOk } },
+    { path: 'backup-diff', options: { methods: ['POST'], body: 'json', handle: handleBackupDiff } },
     { path: 'restore', options: { methods: ['POST'], body: 'json', handle: handleRestore } },
     { path: 'export', options: { methods: ['POST'], body: 'none', handle: handleExport } },
     { path: 'status', options: { methods: ['GET', 'HEAD'], body: 'none', handle: handleStatus } },
@@ -194,12 +198,7 @@ async function handleParse({ body, t }: RouteContext): Promise<ParseResponse> {
       (warning) => warning.key === 'parse.unreadableUrl',
     );
     if (unreadable) {
-      const error: ParseErrorResponse = {
-        ok: false,
-        error: unreadable.message,
-        checked: ['网页正文', '<pre> / <code> 代码块'],
-      };
-      throw new HttpError(422, error.error);
+      throw new HttpError(422, unreadable.message);
     }
     return {
       ok: true,
@@ -253,33 +252,72 @@ async function handleInstall({ ctx, body, t }: RouteContext): Promise<InstallRes
 }
 
 async function handleUpdate({ ctx, body, t }: RouteContext): Promise<InstallResponse> {
-  return updateProfileServer(ctx, body.id, body.serverName, body.spec, body.acknowledged, t);
+  return updateProfileServer(
+    ctx,
+    body.id,
+    body.serverName,
+    body.spec,
+    body.acknowledged,
+    t,
+    body.expectHash,
+    body.mapPatch,
+  );
 }
 
 async function handleDelete({ ctx, body, t }: RouteContext): Promise<InstallResponse> {
-  return deleteProfileServer(ctx, body.id, body.serverName, t);
+  return deleteProfileServer(ctx, body.id, body.serverName, t, body.expectHash);
 }
 
 async function handleToggle({ ctx, body, t }: RouteContext): Promise<InstallResponse> {
-  return toggleProfileServer(ctx, body.id, body.serverName, body.disabled, t);
+  return toggleProfileServer(ctx, body.id, body.serverName, body.disabled, t, body.expectHash);
 }
 
-async function handleDiagnose({ body, t }: RouteContext): Promise<DiagnoseResponse> {
-  let spec;
+function mergeMissingEntries(
+  provided: Record<string, string> | undefined,
+  stored: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const [key, value] of Object.entries(stored)) {
+    setOwnValue(merged, key, value);
+  }
+  for (const [key, value] of Object.entries(provided ?? {})) {
+    if (value !== '' || !Object.hasOwn(merged, key)) {
+      setOwnValue(merged, key, value);
+    }
+  }
+  return merged;
+}
+
+async function handleDiagnose({ ctx, body, t }: RouteContext): Promise<DiagnoseResponse> {
+  let spec: McpServerSpec;
   try {
-    spec = validateSpec(body.spec);
+    spec = validateSpec(body.spec, t);
   } catch (error) {
     throw new HttpError(400, t.t('routes.diagnoseSpecInvalid', { detail: errorMessage(error) }));
   }
+  if (isRecord(body.installed)) {
+    const secrets = readServerSecrets(ctx, body.installed.id, body.installed.serverName);
+    if (secrets) {
+      if (spec.transport === 'stdio' && secrets.env) {
+        spec = { ...spec, env: mergeMissingEntries(spec.env, secrets.env) };
+      } else if (spec.transport === 'streamable-http' && secrets.headers) {
+        spec = { ...spec, headers: mergeMissingEntries(spec.headers, secrets.headers) };
+      }
+    }
+  }
   return diagnoseSpec(spec, body.timeoutMs, t);
+}
+
+function handleBackupDiff({ ctx, body, t }: RouteContext) {
+  return diffBackup(ctx, body.name, t);
 }
 
 async function handleRestore({ ctx, body, t }: RouteContext): Promise<InstallResponse> {
   return restoreBackup(ctx, body.name, body.expectHash, t);
 }
 
-function handleExport({ ctx, t }: RouteContext) {
-  return exportRedacted(ctx, t);
+function handleExport({ ctx }: RouteContext) {
+  return exportRedacted(ctx);
 }
 
 function handleStatus({ ctx, t }: RouteContext): StatusResponse {
@@ -290,8 +328,8 @@ function handleServers({ ctx, t }: RouteContext) {
   return readInstalledServers(ctx, t);
 }
 
-function handleBackups({ ctx, t }: RouteContext) {
-  return readBackups(ctx, t);
+function handleBackups({ ctx }: RouteContext) {
+  return readBackups(ctx);
 }
 
 /** A successful handler result is 200; a refused write is 422. */
@@ -375,16 +413,13 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 // ── test seams ──────────────────────────────────────────────────────────────
 // The parser/security/patch helpers are exported for `node --test`; the DSH
 // loader only consumes `name`, `inject`, and `apply`.
 export { parseSourceText, parseUrlSource } from './parse.js';
 export { assessSpec, assessSpecs } from './security.js';
 export { diagnoseSpec, clampTimeout } from './diagnose.js';
+export { acknowledgementToken, resolveJsEnvValue, specFingerprint } from './shared.js';
 export {
   BACKUP_KEEP,
   backupPatchFile,
@@ -398,11 +433,13 @@ export {
 export {
   composePatch,
   deleteProfileServer,
+  diffBackup,
   exportRedacted,
   installIntoProfile,
   readBackups,
   readInstalledServers,
   readProfileStatus,
+  readServerSecrets,
   renderInsertBlock,
   resolveProfilePatch,
   restoreBackup,

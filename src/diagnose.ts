@@ -15,12 +15,15 @@
  * "the server rejected the handshake".
  */
 import { spawn } from 'node:child_process';
+import pkg from '../package.json';
 import { createTranslator } from './i18n/index.js';
 import type { Translator } from './i18n/types.js';
+import { errorMessage, resolveJsEnvValue, setOwnValue } from './shared.js';
 import type { DiagnoseResponse, DiagnoseStage, McpServerSpec } from './types.js';
 
 /** MCP protocol revision this probe speaks. */
-export const PROTOCOL_VERSION = '2025-06-18';
+const PROTOCOL_VERSION = '2025-06-18';
+const CLIENT_INFO = { name: 'dsh-mcp-installer', version: pkg.version };
 
 const DEFAULT_TIMEOUT_MS = 8000;
 const MIN_TIMEOUT_MS = 1000;
@@ -28,6 +31,16 @@ const MAX_TIMEOUT_MS = 20_000;
 
 /** How many characters of child stderr / HTTP detail are kept for the UI. */
 const MAX_DETAIL_CHARS = 4000;
+const MAX_PROBE_REDIRECTS = 5;
+const MAX_PROBE_BODY_BYTES = 1024 * 1024;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'api-key',
+  'x-auth-token',
+]);
 
 interface JsonRpcError {
   code?: unknown;
@@ -54,6 +67,7 @@ export async function diagnoseSpec(
 ): Promise<DiagnoseResponse> {
   const budget = clampTimeout(timeoutMs);
   const started = Date.now();
+  const deadline = started + budget;
 
   const early = (code: string): DiagnoseResponse => ({
     ok: false,
@@ -68,7 +82,9 @@ export async function diagnoseSpec(
   if (spec.transport === 'streamable-http' && !spec.url) return early('diagnose.missingUrl');
 
   const outcome =
-    spec.transport === 'stdio' ? await probeStdio(spec, budget, t) : await probeHttp(spec, budget, t);
+    spec.transport === 'stdio'
+      ? await probeStdio(spec, budget, deadline, t)
+      : await probeHttp(spec, deadline, t);
   return { ...outcome, name: spec.name, durationMs: Date.now() - started };
 }
 
@@ -76,13 +92,27 @@ export async function diagnoseSpec(
 
 type ProbeBody = Omit<DiagnoseResponse, 'name' | 'durationMs'>;
 
-async function probeStdio(spec: McpServerSpec, budget: number, t: Translator): Promise<ProbeBody> {
+function resolveEnvMap(map: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!map) return out;
+  for (const [key, value] of Object.entries(map)) {
+    setOwnValue(out, key, resolveJsEnvValue(value, process.env));
+  }
+  return out;
+}
+
+async function probeStdio(
+  spec: McpServerSpec,
+  budget: number,
+  deadline: number,
+  t: Translator,
+): Promise<ProbeBody> {
   const command = spec.command ?? '';
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(command, spec.args ?? [], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(spec.env ?? {}) },
+      env: { ...process.env, ...resolveEnvMap(spec.env) },
       windowsHide: true,
       shell: false,
     });
@@ -90,13 +120,18 @@ async function probeStdio(spec: McpServerSpec, budget: number, t: Translator): P
     return fail('spawn', 'diagnose.spawnFailed', t, { detail: errorMessage(error) });
   }
 
-  const rpc = new StdioRpc(child, budget);
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const rpc = new StdioRpc(child);
   try {
-    const initialized = await rpc.request('initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'dsh-mcp-installer', version: '1.1.1' },
-    });
+    const initialized = await rpc.request(
+      'initialize',
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: CLIENT_INFO,
+      },
+      remaining(),
+    );
     if (initialized === 'spawn-error') {
       return fail('spawn', rpc.spawnErrorCode ?? 'diagnose.spawnFailed', t, {
         params: { command },
@@ -117,7 +152,10 @@ async function probeStdio(spec: McpServerSpec, budget: number, t: Translator): P
 
     const info = readServerInfo(initialized.result);
     rpc.notify('notifications/initialized', {});
-    const listed = await rpc.request('tools/list', {});
+    const listed =
+      deadline - Date.now() <= 0
+        ? undefined
+        : await rpc.request('tools/list', {}, remaining());
     const tools =
       listed === undefined || listed === 'spawn-error' ? undefined : readToolNames(listed.result);
 
@@ -144,7 +182,6 @@ async function probeStdio(spec: McpServerSpec, budget: number, t: Translator): P
  */
 class StdioRpc {
   private readonly child: ReturnType<typeof spawn>;
-  private readonly budget: number;
   private readonly pending = new Map<
     number,
     (value: JsonRpcResponse | 'spawn-error' | undefined) => void
@@ -163,9 +200,8 @@ class StdioRpc {
   /** True when the process could not even be started (`ENOENT`). */
   spawnFailed = false;
 
-  constructor(child: ReturnType<typeof spawn>, budget: number) {
+  constructor(child: ReturnType<typeof spawn>) {
     this.child = child;
-    this.budget = budget;
 
     child.on('error', (error: NodeJS.ErrnoException) => {
       this.spawnFailed = true;
@@ -198,6 +234,7 @@ class StdioRpc {
   request(
     method: string,
     params: Record<string, unknown>,
+    timeoutMs: number,
   ): Promise<JsonRpcResponse | 'spawn-error' | undefined> {
     if (this.spawnFailed) return Promise.resolve('spawn-error');
     const id = this.nextId++;
@@ -205,7 +242,7 @@ class StdioRpc {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve(undefined);
-      }, this.budget);
+      }, timeoutMs);
       this.timers.add(timer);
       this.pending.set(id, (value) => {
         clearTimeout(timer);
@@ -308,7 +345,58 @@ class StdioRpc {
 
 // ── streamable-http probe ───────────────────────────────────────────────────
 
-async function probeHttp(spec: McpServerSpec, budget: number, t: Translator): Promise<ProbeBody> {
+function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+      setOwnValue(next, key, value);
+    }
+  }
+  return next;
+}
+
+async function postJsonWithRedirects(
+  startUrl: URL,
+  initialHeaders: Record<string, string>,
+  body: string,
+  deadline: number,
+): Promise<{ response: Response; url: URL; headers: Record<string, string> }> {
+  let currentUrl = startUrl;
+  let currentHeaders = { ...initialHeaders };
+
+  for (let redirects = 0; ; redirects += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('Probe timed out');
+    const response = await fetch(currentUrl.toString(), {
+      method: 'POST',
+      redirect: 'manual',
+      headers: currentHeaders,
+      signal: AbortSignal.timeout(Math.max(1, remaining)),
+      body,
+    });
+    if (response.status < 300 || response.status >= 400) {
+      return { response, url: currentUrl, headers: currentHeaders };
+    }
+    const location = response.headers.get('location');
+    if (!location) {
+      return { response, url: currentUrl, headers: currentHeaders };
+    }
+    await discard(response);
+    if (redirects >= MAX_PROBE_REDIRECTS) {
+      throw new Error(`Too many redirects (max ${MAX_PROBE_REDIRECTS})`);
+    }
+    const nextUrl = new URL(location, currentUrl);
+    if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+      throw new Error(`Unsupported redirect protocol: ${nextUrl.protocol}`);
+    }
+    if (nextUrl.origin !== currentUrl.origin) {
+      currentHeaders = stripCrossOriginHeaders(currentHeaders);
+    }
+    currentUrl = nextUrl;
+  }
+}
+
+async function probeHttp(spec: McpServerSpec, deadline: number, t: Translator): Promise<ProbeBody> {
   const url = spec.url ?? '';
   let parsed: URL;
   try {
@@ -320,33 +408,35 @@ async function probeHttp(spec: McpServerSpec, budget: number, t: Translator): Pr
     return fail('validate', 'diagnose.invalidUrl', t);
   }
 
+  const resolvedHeaders = resolveEnvMap(spec.headers);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
-    ...(spec.headers ?? {}),
+    ...resolvedHeaders,
   };
 
-  let initialize: Response;
+  let initializeHop: { response: Response; url: URL; headers: Record<string, string> };
   try {
-    initialize = await fetch(url, {
-      method: 'POST',
+    initializeHop = await postJsonWithRedirects(
+      parsed,
       headers,
-      signal: AbortSignal.timeout(budget),
-      body: JSON.stringify({
+      JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
         params: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: 'dsh-mcp-installer', version: '1.1.1' },
+          clientInfo: CLIENT_INFO,
         },
       }),
-    });
+      deadline,
+    );
   } catch (error) {
     return fail('connect', 'diagnose.connectFailed', t, { detail: errorMessage(error) });
   }
 
+  const initialize = initializeHop.response;
   const statusLine = `HTTP ${initialize.status} ${initialize.statusText}`.trim();
   if (!initialize.ok) {
     await discard(initialize);
@@ -356,7 +446,7 @@ async function probeHttp(spec: McpServerSpec, budget: number, t: Translator): Pr
     });
   }
 
-  const payload = await readRpcPayload(initialize);
+  const payload = await readRpcPayload(initialize, deadline);
   if (payload.error) {
     return fail('handshake', 'diagnose.handshakeRejected', t, {
       detail: String(payload.error.message ?? ''),
@@ -364,10 +454,12 @@ async function probeHttp(spec: McpServerSpec, budget: number, t: Translator): Pr
   }
   const info = readServerInfo(payload.result);
   const sessionId = initialize.headers.get('mcp-session-id') ?? undefined;
-  const sessionHeaders = sessionId ? { ...headers, 'mcp-session-id': sessionId } : headers;
+  const sessionHeaders = sessionId
+    ? { ...initializeHop.headers, 'mcp-session-id': sessionId }
+    : initializeHop.headers;
 
   // The handshake already proved the endpoint answers; tools are a bonus.
-  const tools = await listHttpTools(url, sessionHeaders, budget);
+  const tools = await listHttpTools(initializeHop.url, sessionHeaders, deadline);
   return {
     ok: true,
     stage: tools ? 'done' : 'tools',
@@ -382,55 +474,135 @@ async function probeHttp(spec: McpServerSpec, budget: number, t: Translator): Pr
 
 /** Call `tools/list`; any failure just means "tools unknown", not "server broken". */
 async function listHttpTools(
-  url: string,
+  url: URL,
   headers: Record<string, string>,
-  budget: number,
+  deadline: number,
 ): Promise<string[] | undefined> {
   try {
-    const initialized = await fetch(url, {
-      method: 'POST',
+    if (deadline - Date.now() <= 0) return undefined;
+    const initialized = await postJsonWithRedirects(
+      url,
       headers,
-      signal: AbortSignal.timeout(budget),
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
-    });
-    await discard(initialized);
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
+      deadline,
+    );
+    await discard(initialized.response);
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      signal: AbortSignal.timeout(budget),
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-    });
-    if (!response.ok) {
-      await discard(response);
+    if (deadline - Date.now() <= 0) return undefined;
+    const listed = await postJsonWithRedirects(
+      initialized.url,
+      initialized.headers,
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      deadline,
+    );
+    if (!listed.response.ok) {
+      await discard(listed.response);
       return undefined;
     }
-    return readToolNames((await readRpcPayload(response)).result);
+    return readToolNames((await readRpcPayload(listed.response, deadline)).result);
   } catch {
     return undefined;
+  }
+}
+
+function parseSseDataLine(line: string): JsonRpcResponse | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('data:')) return undefined;
+  const parsed = safeParse(trimmed.slice('data:'.length).trim());
+  if (parsed && (parsed.result !== undefined || parsed.error !== undefined)) return parsed;
+  return undefined;
+}
+
+async function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // Best effort cancellation when closing bounded/SSE streams early.
   }
 }
 
 /**
  * Read one JSON-RPC payload from a Streamable HTTP response.
  *
- * The transport may answer with plain JSON or with an SSE stream whose `data:`
- * lines each carry one JSON message; both are accepted, and the first message
- * carrying a `result` or `error` wins.
+ * Enforces `MAX_PROBE_BODY_BYTES` and `deadline`, and returns immediately once an
+ * SSE `data:` frame carries a `result` or `error` so open streams never hang.
  */
-async function readRpcPayload(response: Response): Promise<JsonRpcResponse> {
-  const contentType = response.headers.get('content-type') ?? '';
-  const text = await response.text().catch(() => '');
-  if (contentType.includes('text/event-stream')) {
-    for (const line of text.split(/\r?\n/u)) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const parsed = safeParse(trimmed.slice('data:'.length).trim());
-      if (parsed && (parsed.result !== undefined || parsed.error !== undefined)) return parsed;
+async function readRpcPayload(response: Response, deadline: number): Promise<JsonRpcResponse> {
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  const isSse = contentType.includes('text/event-stream');
+  if (!response.body) return {};
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let byteLength = 0;
+
+  try {
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        await cancelReader(reader);
+        break;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const chunkResult = await Promise.race([
+        reader.read(),
+        new Promise<{ done: true; value: undefined }>((resolve) => {
+          timer = setTimeout(() => resolve({ done: true, value: undefined }), remaining);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+
+      if (chunkResult.done || !chunkResult.value) {
+        if (Date.now() >= deadline) await cancelReader(reader);
+        break;
+      }
+
+      const room = MAX_PROBE_BODY_BYTES - byteLength;
+      if (chunkResult.value.byteLength > room) {
+        if (room > 0) {
+          buffer += decoder.decode(chunkResult.value.slice(0, room), { stream: true });
+        }
+        await cancelReader(reader);
+        break;
+      }
+
+      byteLength += chunkResult.value.byteLength;
+      buffer += decoder.decode(chunkResult.value, { stream: true });
+
+      if (isSse) {
+        let newline = buffer.indexOf('\n');
+        while (newline >= 0) {
+          const parsed = parseSseDataLine(buffer.slice(0, newline));
+          buffer = buffer.slice(newline + 1);
+          if (parsed) {
+            await cancelReader(reader);
+            return parsed;
+          }
+          newline = buffer.indexOf('\n');
+        }
+      }
     }
+
+    buffer += decoder.decode();
+    if (isSse) {
+      for (const line of buffer.split(/\r?\n/u)) {
+        const parsed = parseSseDataLine(line);
+        if (parsed) return parsed;
+      }
+      return {};
+    }
+    return safeParse(buffer) ?? {};
+  } catch {
     return {};
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock may already be released.
+    }
   }
-  return safeParse(text) ?? {};
 }
 
 function safeParse(text: string): JsonRpcResponse | undefined {
@@ -497,8 +669,4 @@ function fail(
     message: t.t(code, options.params),
     detail: options.detail === '' ? undefined : options.detail,
   };
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -102,7 +102,7 @@ export function writePatchAtomic(patchPath: string, content: string): void {
 }
 
 /** Sibling backup file name for one patch file and instant. */
-export function backupNameFor(patchPath: string, now: Date = new Date()): string {
+function backupNameFor(patchPath: string, now: Date = new Date()): string {
   return `${basename(patchPath)}${BACKUP_MARKER}${backupStamp(now)}`;
 }
 

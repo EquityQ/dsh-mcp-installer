@@ -12,14 +12,14 @@
  * with the text, so the Client can re-localize without string matching.
  */
 
+import { JS_EXPRESSION_PREFIX } from './shared.js';
+export { JS_EXPRESSION_PREFIX };
+
 /** Transport kinds understood by the source formats we accept. */
 export type Transport = 'stdio' | 'streamable-http' | 'sse';
 
 /** Where the spec came from; used for display and audit text only. */
 export type SourceKind = 'paste' | 'markdown' | 'web';
-
-/** Prefix marking an env/header value that must be written as a `!!js` expression. */
-export const JS_EXPRESSION_PREFIX = '!!js ';
 
 /** One normalized MCP server. Missing optional fields are genuinely absent. */
 export interface McpServerSpec {
@@ -109,14 +109,6 @@ export interface ParseResponse {
   risks: Record<string, RiskAssessment>;
 }
 
-/** Failed `/parse` payload (unreadable URL, empty input, bad request). */
-export interface ParseErrorResponse {
-  ok: false;
-  error: string;
-  /** Locations that were inspected; the UI lists them for debugging. */
-  checked?: string[];
-}
-
 /**
  * What to do when an incoming server already exists.
  *
@@ -125,21 +117,6 @@ export interface ParseErrorResponse {
  *  - `fail`      abort the whole batch (the historical behavior)
  */
 export type ConflictStrategy = 'skip' | 'overwrite' | 'fail';
-
-/** `/install` request body. */
-export interface InstallRequestBody {
-  specs?: unknown;
-  /** Server names whose `high` risk the user explicitly acknowledged. */
-  acknowledged?: unknown;
-  /** Conflict policy; defaults to `fail`. */
-  strategy?: unknown;
-  /**
-   * SHA-256 of the patch content the Client previewed (from `/status`).
-   * When present and the file changed since, the write is refused so a
-   * concurrent edit is never silently overwritten.
-   */
-  expectHash?: unknown;
-}
 
 /** One server that was deliberately not written, with the reason. */
 export interface SkippedServer {
@@ -167,10 +144,19 @@ export interface InstallResponse {
   error?: string;
   /** Update was rejected until the user explicitly acknowledges high risk. */
   acknowledgementRequired?: boolean;
+  /** Content-bound token expected when confirming a high-risk `/update`. */
+  acknowledgementToken?: string;
   /** The file changed on disk after the Client previewed it. */
   conflict?: boolean;
   /** Current SHA-256 of the patch, so the Client can retry against it. */
   currentHash?: string;
+}
+
+/** Patch operations applied to an installed server's env or headers map. */
+export interface MapPatch {
+  set?: Record<string, string>;
+  remove?: string[];
+  toEnv?: string[];
 }
 
 /** One existing `@deepseek-ai/dsh-mcp-client` row found in a patch. */
@@ -263,11 +249,6 @@ export interface ServersResponse {
   warnings: string[];
 }
 
-/** `/assess` request body: re-run the safety review after an inline edit. */
-export interface AssessRequestBody {
-  specs?: unknown;
-}
-
 /** One spec that failed validation during `/assess`. */
 export interface InvalidSpec {
   index: number;
@@ -291,12 +272,16 @@ export interface BackupsResponse {
   keep: number;
 }
 
-/** `/restore` request body. */
-export interface RestoreRequestBody {
-  /** Backup file name (not a path), as returned by `/backups`. */
-  name?: unknown;
-  /** SHA-256 the Client expects the current patch to have. */
-  expectHash?: unknown;
+/** `/backup-diff` payload: semantic comparison between current patch and a backup. */
+export interface BackupDiffResponse {
+  ok: true;
+  name: string;
+  added: string[];
+  removed: string[];
+  changed: string[];
+  unchanged: number;
+  currentCount: number;
+  backupCount: number;
 }
 
 /** `/export` payload: a redacted, portable bundle of the installed servers. */
@@ -320,13 +305,6 @@ export type DiagnoseStage =
   | 'handshake'
   | 'tools'
   | 'done';
-
-/** `/diagnose` request body. */
-export interface DiagnoseRequestBody {
-  spec?: unknown;
-  /** Milliseconds the whole probe may take; clamped by the Host. */
-  timeoutMs?: unknown;
-}
 
 /** `/diagnose` payload: the outcome of one connection probe. */
 export interface DiagnoseResponse {

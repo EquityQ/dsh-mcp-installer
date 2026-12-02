@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { apply, ROUTE_PREFIX } from '../lib/index.js';
+import { apply, isSameOrigin, ROUTE_PREFIX } from '../lib/index.js';
 import { SAMPLES } from './fixtures/samples.mjs';
 
 /**
@@ -110,6 +110,7 @@ test('routes: every route is registered under the documented prefix', async () =
       'delete',
       'toggle',
       'diagnose',
+      'backup-diff',
       'restore',
       'export',
       'status',
@@ -501,6 +502,164 @@ test('routes: responses localize from Accept-Language', async () => {
       headers: { 'accept-language': 'zh-CN' },
     });
     assert.match(chinese.payload.message, /[\u4e00-\u9fff]/);
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('routes: /diagnose refuses sse transport with a clear verdict', async () => {
+  const { root, profileDir } = tempProfile();
+  const host = await startHost({ profileDir });
+  try {
+    const response = await call(host.base, 'diagnose', {
+      method: 'POST',
+      body: {
+        spec: { name: 'sse', transport: 'sse', url: 'https://x.test/sse', source: 'paste' },
+        timeoutMs: 1000,
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.ok, false);
+    assert.equal(response.payload.code, 'diagnose.sseUnsupported');
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('routes: request trust delegates to the authenticated DSH connection fence', () => {
+  const acceptedRequest = { method: 'POST', headers: {} };
+  const accepted = {
+    connection: { requestRejection: (request) => (request === acceptedRequest ? undefined : 403) },
+  };
+  assert.equal(isSameOrigin(accepted, acceptedRequest), true);
+
+  const rejectedRequest = { method: 'POST', headers: { origin: 'https://evil.example' } };
+  const rejected = {
+    connection: { requestRejection: (request) => (request === rejectedRequest ? 403 : undefined) },
+  };
+  assert.equal(isSameOrigin(rejected, rejectedRequest), false);
+
+  const unavailable = {
+    connection: {
+      requestRejection: () => {
+        throw new Error('unavailable');
+      },
+    },
+  };
+  assert.equal(isSameOrigin(unavailable, acceptedRequest), false);
+});
+
+test('routes: /update, /delete, and /toggle enforce expectHash optimistic locking', async () => {
+  const { root, profileDir, patch } = tempProfile();
+  writeFileSync(
+    patch,
+    `- insert:
+    - id: mcp-lock
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: lock
+        transport: stdio
+        command: node
+        args: ["a.js"]
+`,
+  );
+  const host = await startHost({ profileDir });
+  try {
+    const stale = 'stale-hash-value';
+    const upd = await call(host.base, 'update', {
+      method: 'POST',
+      body: {
+        id: 'mcp-lock',
+        serverName: 'lock',
+        spec: { name: 'lock', transport: 'stdio', command: 'node', args: ['b.js'], source: 'paste' },
+        acknowledged: [],
+        expectHash: stale,
+      },
+    });
+    assert.equal(upd.status, 422);
+    assert.equal(upd.payload.conflict, true);
+    assert.ok(typeof upd.payload.currentHash === 'string');
+
+    const tog = await call(host.base, 'toggle', {
+      method: 'POST',
+      body: { id: 'mcp-lock', serverName: 'lock', disabled: true, expectHash: stale },
+    });
+    assert.equal(tog.status, 422);
+    assert.equal(tog.payload.conflict, true);
+
+    const del = await call(host.base, 'delete', {
+      method: 'POST',
+      body: { id: 'mcp-lock', serverName: 'lock', expectHash: stale },
+    });
+    assert.equal(del.status, 422);
+    assert.equal(del.payload.conflict, true);
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('routes: POST /update supports mapPatch and POST /backup-diff previews restore delta', async () => {
+  const { root, profileDir, patch } = tempProfile();
+  writeFileSync(
+    patch,
+    `- insert:
+    - id: mcp-srv1
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: srv1
+        transport: stdio
+        command: node
+        args: ["index.js"]
+        env:
+          EXISTING_KEY: "keep-secret"
+          OLD_KEY: "drop-me"
+`,
+  );
+  const host = await startHost({ profileDir });
+  try {
+    const st = await call(host.base, 'status');
+    const upd = await call(host.base, 'update', {
+      method: 'POST',
+      body: {
+        id: 'mcp-srv1',
+        serverName: 'srv1',
+        spec: { name: 'srv1', transport: 'stdio', command: 'node', args: ['v2.js'], source: 'paste' },
+        acknowledged: [],
+        expectHash: st.payload.hash,
+        mapPatch: {
+          remove: ['OLD_KEY'],
+          toEnv: ['EXISTING_KEY'],
+          set: { EXTRA: '!!js process.env.EXTRA_VAR' },
+        },
+      },
+    });
+    assert.equal(upd.status, 200, JSON.stringify(upd.payload));
+    const afterYaml = readFileSync(patch, 'utf8');
+    assert.match(afterYaml, /EXISTING_KEY:\s*!!js process\.env\.EXISTING_KEY/u);
+    assert.match(afterYaml, /EXTRA:\s*!!js process\.env\.EXTRA_VAR/u);
+    assert.doesNotMatch(afterYaml, /OLD_KEY/);
+
+    const backups = await call(host.base, 'backups');
+    assert.equal(backups.status, 200);
+    assert.equal(backups.payload.backups.length, 1);
+
+    const diff = await call(host.base, 'backup-diff', {
+      method: 'POST',
+      body: { name: backups.payload.backups[0].name },
+    });
+    assert.equal(diff.status, 200);
+    assert.equal(diff.payload.ok, true);
+    assert.deepEqual(diff.payload.changed, ['srv1']);
+
+    const bad = await call(host.base, 'backup-diff', {
+      method: 'POST',
+      body: { name: '../nope' },
+    });
+    assert.equal(bad.status, 422);
+    assert.equal(bad.payload.ok, false);
   } finally {
     await host.close();
     rmSync(root, { recursive: true, force: true });

@@ -1,20 +1,14 @@
 /**
- * Unit tests for the Client half's pure logic.
+ * Unit tests for the Client half's pure logic and built module-loader bundle.
  *
- * `src/client/page.tsx` is React, but the pieces that can silently go wrong —
- * server-name validation, draft → spec assembly, the `!!js` expression
- * conversion, conflict-strategy labelling — are plain functions, so they live
- * outside every component and are exported for exactly this file.
+ * `src/client/helpers.ts` holds all pure logic (server-name validation,
+ * draft → spec assembly, `!!js` expression conversion, conflict-strategy
+ * labelling) with no React dependency, so this test bundles it directly.
  *
- * There is no DOM under `node --test` and `react` is not a runtime dependency
- * of this package, so the client module graph is bundled with esbuild (already
- * a devDependency, used by scripts/build.mjs) while `react` and
- * `react/jsx-runtime` are aliased to inert stubs. Nothing is rendered; only
- * exported helpers, the locale dictionaries and the CSS template are touched.
- *
- * Run with `node --test test/client.test.mjs`.
+ * Run with `npm test` (builds lib/ first).
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
@@ -24,50 +18,16 @@ import { SAMPLES } from './fixtures/samples.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const REACT_STUB = `export const Fragment = Symbol.for('react.fragment');
-export function useState(value) { return [typeof value === 'function' ? value() : value, () => {}]; }
-export function useRef(value) { return { current: value }; }
-export function useMemo(factory) { return factory(); }
-export function useCallback(fn) { return fn; }
-export function useEffect() {}
-export function useReducer(state) { return [state, () => {}]; }
-export function createElement() { throw new Error('the DOM is not available in node --test'); }
-export default { Fragment, useState, useRef, useMemo, useCallback, useEffect, useReducer };`;
-
-const JSX_RUNTIME_STUB = `function inert() { throw new Error('the DOM is not available in node --test'); }
-export const jsx = inert;
-export const jsxs = inert;
-export const jsxDEV = inert;
-export const Fragment = Symbol.for('react.fragment');`;
-
-/** Alias react (and jsx-runtime) to in-memory stubs. */
-const stubPlugin = {
-  name: 'react-stub',
-  setup(pluginBuild) {
-    pluginBuild.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'stub' }));
-    pluginBuild.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({
-      path: 'jsx-runtime',
-      namespace: 'stub',
-    }));
-    pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => ({
-      contents: args.path === 'react' ? REACT_STUB : JSX_RUNTIME_STUB,
-      loader: 'js',
-    }));
-  },
-};
-
 /**
- * Bundle the client source into one ESM string that Node can import.
- *
- * The virtual entry re-exports the page helpers plus the locale dictionaries,
- * so one bundle covers both the logic and the i18n parity checks.
+ * Bundle the pure client helpers, locale dictionaries and shared types.
  */
 async function loadClientModule() {
   const result = await build({
     absWorkingDir: root,
     stdin: {
       contents: [
-        "export * from './page';",
+        "export * from './helpers';",
+        "export { resolveJsEnvValue, sha256HexSync } from '../shared';",
         "export { dictionaries } from './locale';",
         "export { JS_EXPRESSION_PREFIX } from '../types';",
       ].join('\n'),
@@ -80,9 +40,7 @@ async function loadClientModule() {
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
-    jsx: 'automatic',
     logLevel: 'silent',
-    plugins: [stubPlugin],
   });
   const code = result.outputFiles[0].text;
   return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
@@ -631,21 +589,29 @@ test('the plugin always displays under its package name', () => {
 });
 
 test('no user-visible copy is hard-coded Chinese inside the module logic', () => {
-  // The page may only carry Chinese in comments; anything that looks like a
-  // quoted Chinese literal would bypass the translator.
-  const source = readFileSync(resolve(root, 'src/client/page.tsx'), 'utf8');
-  const withoutComments = source
-    .replace(/\/\*[\s\S]*?\*\//gu, '')
-    .replace(/(^|[^:])\/\/.*$/gmu, '$1');
-  const match = /(['"`])[^'"`\n]*[\u4e00-\u9fff][^'"`\n]*\1/u.exec(withoutComments);
-  assert.equal(match, null, `hard-coded Chinese string: ${match?.[0]}`);
+  // Client UI modules may only carry Chinese in comments or regexes; anything
+  // that looks like a quoted Chinese literal would bypass the translator.
+  for (const rel of [
+    'src/client/index.tsx',
+    'src/client/helpers.ts',
+    'src/client/styles.ts',
+    'src/client/components.tsx',
+    'src/client/page.tsx',
+  ]) {
+    const source = readFileSync(resolve(root, rel), 'utf8');
+    const withoutComments = source
+      .replace(/\/\*[\s\S]*?\*\//gu, '')
+      .replace(/(^|[^:])\/\/.*$/gmu, '$1');
+    const match = /(['"`])[^'"`\n]*[\u4e00-\u9fff][^'"`\n]*\1/u.exec(withoutComments);
+    assert.equal(match, null, `hard-coded Chinese string in ${rel}: ${match?.[0]}`);
+  }
 });
 
 // ── the stylesheet is still a single template literal ──────────────────────
 
 test('the page still ships one CSS template literal with the original classes', () => {
-  const source = readFileSync(resolve(root, 'src/client/page.tsx'), 'utf8');
-  assert.match(source, /const CSS = `[\s\S]*`\.trim\(\);/u);
+  const source = readFileSync(resolve(root, 'src/client/styles.ts'), 'utf8');
+  assert.match(source, /export const CSS = `[\s\S]*`\.trim\(\);/u);
   for (const className of [
     '.mcpi-root{',
     '.mcpi-table th{position:sticky;',
@@ -658,17 +624,195 @@ test('the page still ships one CSS template literal with the original classes', 
 
 // ── the /diagnose `ok` flag is a result, not a request status ──────────────
 
-test('/diagnose goes through the lenient reader so a failed probe still renders', () => {
-  const source = readFileSync(resolve(root, 'src/client/page.tsx'), 'utf8');
-  // A server that cannot start answers HTTP 200 with ok:false — a result to
-  // display, not a failed request. The probe therefore uses `getJson`, which
-  // ignores the body's `ok` flag while still throwing on a protocol error.
-  const probeStart = source.indexOf('function ProbePanel');
+test('/diagnose goes through the lenient reader and ProbePanel callers pass key', () => {
+  const componentsSource = readFileSync(resolve(root, 'src/client/components.tsx'), 'utf8');
+  const helpersSource = readFileSync(resolve(root, 'src/client/helpers.ts'), 'utf8');
+  const pageSource = readFileSync(resolve(root, 'src/client/page.tsx'), 'utf8');
+
+  const probeStart = componentsSource.indexOf('export function ProbePanel');
   assert.notEqual(probeStart, -1, 'ProbePanel must exist');
-  const probeBody = source.slice(probeStart);
+  const probeBody = componentsSource.slice(probeStart, componentsSource.indexOf('export function PreviewTableRow'));
   assert.equal(probeBody.includes("getJson<DiagnoseResponse>('diagnose'"), true);
   assert.equal(probeBody.includes("request<DiagnoseResponse>('diagnose'"), false);
-  // Both readers exist and stay distinct.
-  assert.match(source, /async function request<T>\(/u);
-  assert.match(source, /async function getJson<T>\(/u);
+  assert.match(helpersSource, /export async function request<T>\(/u);
+  assert.match(helpersSource, /export async function getJson<T>\(/u);
+  assert.match(componentsSource, /<ProbePanel[\s\S]*?key=\{probe\.key\}/u);
+  assert.match(pageSource, /<ProbePanel[\s\S]*?key=\{probe\.key\}/u);
+});
+
+// ── built lib/client.js module-loader bundle ──────────────────────────────
+
+test('built lib/client.js registers into a DSH-like browser context', () => {
+  const source = readFileSync(resolve(root, 'lib/client.js'), 'utf8');
+  const definitions = [];
+  const windowStub = { __ModuleLoader__: { load: (definition) => definitions.push(definition) } };
+  new Function('window', 'require', `${source}\nreturn window;`)(windowStub, (name) => {
+    throw new Error(`the factory must not require(${name}) at load time`);
+  });
+
+  assert.equal(definitions.length, 1);
+  const definition = definitions[0];
+  assert.equal(definition.id, 'dsh-mcp-installer');
+  assert.equal(typeof definition.factory, 'function');
+
+  const reactStub = {
+    Fragment: Symbol('Fragment'),
+    createElement: () => null,
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
+    createContext: () => ({ Provider: null, Consumer: null }),
+    forwardRef: (fn) => fn,
+    memo: (fn) => fn,
+  };
+  reactStub.default = reactStub;
+  const jsxRuntime = {
+    jsx: () => null,
+    jsxs: () => null,
+    jsxDEV: () => null,
+    Fragment: Symbol('Fragment'),
+  };
+
+  const externals = [];
+  const exports = definition.factory((name) => {
+    externals.push(name);
+    if (name === 'react') return reactStub;
+    if (name === 'react/jsx-runtime') return jsxRuntime;
+    throw new Error(`unexpected external module: ${name}`);
+  });
+
+  assert.equal(
+    externals.every((name) => name === 'react' || name === 'react/jsx-runtime'),
+    true,
+  );
+  assert.equal(typeof exports.apply, 'function');
+  assert.equal(Array.isArray(exports.inject), true);
+  assert.equal(exports.NS, 'settings.mcpInstaller');
+
+  const registrations = [];
+  const dictionaries = [];
+  const ctx = {
+    slots: {
+      register: (options, component) => {
+        registrations.push({ options, component });
+        return () => {};
+      },
+      inject: (key, callback) => {
+        assert.equal(key, 'settings.section');
+        void callback();
+        return () => {};
+      },
+    },
+    locale: {
+      bind: (namespace) => (key) => `${namespace}:${key}`,
+      register: (namespace, dict) => {
+        dictionaries.push({ namespace, dict });
+        return () => {};
+      },
+    },
+    effect: (callback) => {
+      const dispose = callback();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+  };
+
+  exports.apply(ctx);
+
+  assert.equal(dictionaries.length, 1);
+  const registered = dictionaries[0];
+  assert.equal(registered.namespace, 'settings.mcpInstaller');
+  const enKeys = Object.keys(registered.dict.en ?? {});
+  const zhKeys = Object.keys(registered.dict.zh ?? {});
+  assert.equal(enKeys.join(','), zhKeys.join(','));
+  assert.ok(enKeys.length > 150, `expected > 150 locale keys, got ${enKeys.length}`);
+
+  assert.equal(registrations.length, 1);
+  const section = registrations[0].options;
+  assert.equal(section.name, 'settings.section');
+  assert.equal(section.id, 'mcp-installer');
+  assert.equal(section.label(), 'settings.mcpInstaller:nav');
+  assert.equal(typeof registrations[0].component, 'function');
+
+  const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+  for (const lang of ['en', 'zh']) {
+    assert.equal(registered.dict[lang].nav, pkg.name);
+    assert.equal(registered.dict[lang].title, pkg.name);
+    const meta = JSON.parse(readFileSync(resolve(root, `locale/${lang}.json`), 'utf8'));
+    assert.equal(meta.meta.title, pkg.name);
+  }
+  const untranslated = enKeys.filter(
+    (key) => !['nav', 'title'].includes(key) && /[\u4e00-\u9fff]/u.test(registered.dict.en[key]),
+  );
+  assert.deepEqual(untranslated, []);
+});
+
+test('pure-JS sha256HexSync and content-bound acknowledgementToken match Node crypto', () => {
+  for (const sample of ['', 'abc', 'utf8-中文-✓', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64)]) {
+    assert.equal(
+      client.sha256HexSync(sample),
+      createHash('sha256').update(sample, 'utf8').digest('hex'),
+    );
+  }
+  const fpA = client.specFingerprint(stdioSpec);
+  const fpB = client.specFingerprint({ ...stdioSpec, args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'] });
+  assert.notEqual(fpA, fpB);
+  assert.equal(client.acknowledgementToken(stdioSpec), `filesystem:${fpA}`);
+});
+
+test('resolveJsEnvValue handles direct, template, and blocks arbitrary expressions', () => {
+  const env = { A: 'alpha', B: 'beta' };
+  assert.equal(client.resolveJsEnvValue('!!js process.env.A', env), 'alpha');
+  assert.equal(client.resolveJsEnvValue('!!js process.env.MISSING', env), '');
+  assert.equal(client.resolveJsEnvValue('!!js `Bearer ${process.env.A}:${process.env.B}`', env), 'Bearer alpha:beta');
+  assert.equal(client.resolveJsEnvValue('!!js `bad ${1+1}`', env), '!!js `bad ${1+1}`');
+  assert.equal(client.resolveJsEnvValue('!!js require("fs").readFileSync("/etc/passwd")', env), '!!js require("fs").readFileSync("/etc/passwd")');
+});
+
+test('quick-fix helpers, installed filters, and buildMapPatch behave deterministically', () => {
+  assert.equal(client.upgradeUrlToHttps('http://mcp.example.com/mcp'), 'https://mcp.example.com/mcp');
+  assert.equal(client.upgradeUrlToHttps('https://mcp.example.com/mcp'), undefined);
+
+  assert.equal(
+    client.pinPackageInArgs('-y\n@scope/pkg\n.', '@scope/pkg', 'npx', '1.2.3'),
+    '-y\n@scope/pkg@1.2.3\n.',
+  );
+  assert.equal(
+    client.pinPackageInArgs('mcp-py@latest\n--port\n8080', 'mcp-py', 'uvx', '0.4.1'),
+    'mcp-py==0.4.1\n--port\n8080',
+  );
+  assert.equal(client.pinPackageInArgs('-y\npkg', 'pkg', 'npx', 'latest'), undefined);
+
+  const sampleServers = [
+    { id: '1', serverName: 'a', transport: 'stdio', layer: 'profile', active: true, disabled: false, envKeys: [], headerKeys: [], editable: true, toolCount: 0, tools: [] },
+    { id: '2', serverName: 'b', transport: 'stdio', layer: 'home', active: false, disabled: false, envKeys: [], headerKeys: [], editable: false, toolCount: 0, tools: [] },
+    { id: '3', serverName: 'c', transport: 'stdio', layer: 'profile', active: false, disabled: true, envKeys: [], headerKeys: [], editable: true, toolCount: 0, tools: [] },
+  ];
+  assert.deepEqual(
+    client.filterInstalledServers(sampleServers, { query: '', layer: 'profile', status: 'active' }).map((s) => s.id),
+    ['1'],
+  );
+  assert.deepEqual(
+    client.filterInstalledServers(sampleServers, { query: '', layer: 'all', status: 'disabled' }).map((s) => s.id),
+    ['3'],
+  );
+
+  assert.equal(
+    client.buildMapPatch({ removeKeys: [], toEnvKeys: [], replaceValues: {}, addedEntries: [{ key: '  ', value: 'x' }] }),
+    undefined,
+  );
+  assert.deepEqual(
+    client.buildMapPatch({
+      removeKeys: ['OLD'],
+      toEnvKeys: ['KEEP', 'OLD'],
+      replaceValues: { TOKEN: 'new-val', OLD: 'ignored' },
+      addedEntries: [{ key: 'NEW_VAR', value: '!!js process.env.X' }],
+    }),
+    {
+      set: { TOKEN: 'new-val', NEW_VAR: '!!js process.env.X' },
+      remove: ['OLD'],
+      toEnv: ['KEEP'],
+    },
+  );
 });

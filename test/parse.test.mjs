@@ -1,46 +1,64 @@
 /**
- * Unit tests for the Host half: source parsing, risk assessment, spec
- * validation, and profile-patch rendering/scanning.
+ * Unit tests for source parsing (`src/parse.ts`), URL hardening, shellSplit,
+ * and `parse.*` localization completeness.
  *
  * Run with `npm test` (builds lib/ first, then runs this file with Node's test runner).
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
-  assessSpec,
-  assessSpecs,
-  composePatch,
-  deleteProfileServer,
-  installIntoProfile,
-  isSameOrigin,
-  parseUrlSource,
+  catalogKeys,
+  createTranslator,
+  messageEntry,
   parseSourceText,
-  readInstalledServers,
-  renderInsertBlock,
-  scanPatchText,
-  updateProfileServer,
-  validateSpec,
+  parseUrlSource,
 } from '../lib/index.js';
 
-test('request trust delegates to the authenticated DSH connection fence', () => {
-  const acceptedRequest = { method: 'POST', headers: {} };
-  const accepted = {
-    connection: { requestRejection: (request) => (request === acceptedRequest ? undefined : 403) },
-  };
-  assert.equal(isSameOrigin(accepted, acceptedRequest), true);
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const HAN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
 
-  const rejectedRequest = { method: 'POST', headers: { origin: 'https://evil.example' } };
-  const rejected = {
-    connection: { requestRejection: (request) => (request === rejectedRequest ? 403 : undefined) },
-  };
-  assert.equal(isSameOrigin(rejected, rejectedRequest), false);
+const isParseKey = (key) => key.startsWith('parse.');
 
-  const unavailable = { connection: { requestRejection: () => { throw new Error('unavailable'); } } };
-  assert.equal(isSameOrigin(unavailable, acceptedRequest), false);
-});
+function parseKeys(outcome) {
+  return outcome.warningDetails.map((detail) => detail.key);
+}
+
+async function withFetch(stub, run) {
+  const original = globalThis.fetch;
+  globalThis.fetch = stub;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+const wasRateLimited = (outcome) =>
+  outcome.warningDetails.some((detail) => detail.key === 'parse.tooManyRequests');
+
+async function drainGates(gates, promise) {
+  let settled = false;
+  const track = promise.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  for (let round = 0; round < 400 && !settled; round += 1) {
+    await new Promise((tick) => setImmediate(tick));
+    const gate = gates.shift();
+    if (gate) gate();
+  }
+  assert.equal(settled, true, 'the fetch queue must drain, not hang');
+  await track;
+}
+
+// ── structured formats ──────────────────────────────────────────────────────
 
 const claudeDesktopJson = JSON.stringify(
   {
@@ -139,65 +157,6 @@ test('parses a TOML server named `__proto__` without changing object prototypes'
   assert.equal(({}).polluted, undefined);
 });
 
-test('bounds URL response reads and cancels the oversized stream', async () => {
-  let canceled = false;
-  const body = new ReadableStream({
-    pull(controller) {
-      controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1).fill(32));
-    },
-    cancel() {
-      canceled = true;
-    },
-  });
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(body, { headers: { 'content-type': 'text/plain' } });
-  try {
-    const outcome = await parseUrlSource('https://93.184.216.34/config');
-    assert.equal(outcome.source, 'web');
-    assert.ok(outcome.warnings.some((warning) => warning.includes('已截断')));
-    assert.equal(canceled, true);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('rejects private URL targets before fetching', async () => {
-  const originalFetch = globalThis.fetch;
-  let called = false;
-  globalThis.fetch = async () => {
-    called = true;
-    return new Response('unexpected');
-  };
-  try {
-    const outcome = await parseUrlSource('http://127.0.0.1:8080/config');
-    assert.equal(outcome.specs.length, 0);
-    assert.ok(outcome.warnings.some((warning) => warning.includes('目标地址属于')));
-    assert.equal(called, false);
-    const mapped = await parseUrlSource('http://[::ffff:127.0.0.1]:8080/config');
-    assert.equal(mapped.specs.length, 0);
-    assert.ok(mapped.warnings.some((warning) => warning.includes('目标地址属于')));
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('validates redirect targets instead of following into private networks', async () => {
-  const originalFetch = globalThis.fetch;
-  const requested = [];
-  globalThis.fetch = async (url) => {
-    requested.push(String(url));
-    return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8080/config' } });
-  };
-  try {
-    const outcome = await parseUrlSource('https://93.184.216.34/config');
-    assert.equal(outcome.specs.length, 0);
-    assert.ok(outcome.warnings.some((warning) => warning.includes('重定向目标不允许')));
-    assert.deepEqual(requested, ['https://93.184.216.34/config']);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test('parses Markdown by scanning fenced code blocks', () => {
   const markdown = `# MCP servers
 
@@ -223,6 +182,19 @@ args = ["mcp-server-memory"]
     outcome.specs.map((spec) => spec.name).sort(),
     ['filesystem', 'memory'],
   );
+});
+
+test('parses untagged fenced code blocks containing Codex TOML', () => {
+  const markdown = `\`\`\`
+[mcp_servers.docs]
+url = "https://mcp.example.com/mcp"
+\`\`\`
+`;
+  const outcome = parseSourceText(markdown);
+  assert.equal(outcome.source, 'markdown');
+  assert.equal(outcome.specs.length, 1);
+  assert.equal(outcome.specs[0].name, 'docs');
+  assert.equal(outcome.specs[0].transport, 'streamable-http');
 });
 
 test('ignores out-of-range numeric HTML entities without crashing', () => {
@@ -270,462 +242,550 @@ test('parses single-spec objects that carry name + command', () => {
   assert.equal(outcome.specs[0].name, 'solo');
 });
 
-test('risk: trusted npx is a warning only (network), not an acknowledgement gate', () => {
-  const risk = assessSpec({
-    name: 'fs',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem'],
-    source: 'paste',
-  });
-  assert.equal(risk.level, 'warning');
-  assert.equal(risk.installable, true);
-  assert.equal(risk.requiresAcknowledgement, false);
-  assert.equal(risk.networkAccess, true);
+// ── warningDetails plumbing ────────────────────────────────────────────────
+
+test('warningDetails mirrors warnings one-for-one, with stable keys', () => {
+  const outcome = parseSourceText('Just some prose with no MCP data.');
+  assert.equal(outcome.warningDetails.length, outcome.warnings.length);
+  assert.deepEqual(
+    outcome.warningDetails.map((detail) => detail.message),
+    outcome.warnings,
+    'detail.message must be the same localized text pushed into warnings',
+  );
+  const notFound = outcome.warningDetails.find((detail) => detail.key === 'parse.notFound');
+  assert.ok(notFound, 'a failed parse must carry the parse.notFound key');
+  assert.ok(notFound.params.checked.includes('JSON'), 'the note must list what was inspected');
+  assert.ok(notFound.message.includes('未找到 MCP 配置'));
 });
 
-test('risk: unknown bare command requires acknowledgement', () => {
-  const risk = assessSpec({
-    name: 'mystery',
-    transport: 'stdio',
-    command: 'mcp-runner',
-    source: 'paste',
-  });
-  assert.equal(risk.level, 'high');
-  assert.equal(risk.requiresAcknowledgement, true);
-  assert.equal(risk.installable, true);
+test('parseSourceText and parseUrlSource take an optional trailing translator', async () => {
+  const zh = parseSourceText('no mcp here');
+  const en = parseSourceText('no mcp here', createTranslator('en'));
+  assert.notDeepEqual(zh.warnings, en.warnings, 'English must render different text');
+  assert.match(en.warnings[0], /No MCP configuration was found/u);
+  assert.doesNotMatch(en.warnings[0], HAN);
+  assert.deepEqual(parseKeys(zh), parseKeys(en));
+  assert.ok(zh.warnings[0].includes('未找到 MCP 配置'));
+
+  const refused = await parseUrlSource('http://127.0.0.1/x', createTranslator('en'));
+  assert.equal(refused.specs.length, 0);
+  assert.ok(refused.warnings.some((warning) => /private|reserved/iu.test(warning)));
 });
 
-test('risk: rm -rf and shell interpreters are high risk', () => {
-  const dangerous = assessSpec({
-    name: 'bad',
-    transport: 'stdio',
-    command: 'bash',
-    args: ['-c', 'rm -rf /tmp/work && npx evil'],
-    source: 'paste',
-  });
-  assert.equal(dangerous.level, 'high');
-  assert.ok(dangerous.reasons.some((reason) => reason.includes('rm -rf')));
+test('translator parameters are interpolated, not left as placeholders', () => {
+  const markdown = `\`\`\`json
+{"mcpServers":{"dup":{"command":"node"}}}
+\`\`\`
+
+\`\`\`json
+{"mcpServers":{"dup":{"command":"node"}}}
+\`\`\`
+`;
+  const outcome = parseSourceText(markdown);
+  const detail = outcome.warningDetails.find((item) => item.key === 'parse.duplicateName');
+  assert.ok(detail, 'a repeated server name must be reported');
+  assert.equal(detail.params.name, 'dup');
+  assert.ok(detail.message.includes('"dup"'), 'the name must be interpolated into the text');
+  assert.doesNotMatch(detail.message, /\{name\}/u);
+  assert.equal(outcome.specs.length, 1, 'only the first duplicate is kept');
 });
 
-test('risk: runtimes executing inline scripts require acknowledgement', () => {
-  const cases = [
-    ['node', ['-e', 'process.exit(0)']],
-    ['node', ['--trace-warnings', '--eval', 'process.exit(0)']],
-    ['python', ['-c', 'print("ok")']],
-    ['python', ['-W', 'ignore', '-c', 'print("ok")']],
-    ['bun', ['--eval', 'process.exit(0)']],
-    ['deno', ['eval', 'Deno.exit(0)']],
-    ['deno', ['--quiet', 'eval', 'Deno.exit(0)']],
-  ];
-  for (const [command, args] of cases) {
-    const risk = assessSpec({ name: command, transport: 'stdio', command, args, source: 'paste' });
-    assert.equal(risk.level, 'high', `${command} inline scripts should be high risk`);
-    assert.equal(risk.requiresAcknowledgement, true);
+// ── shellSplit: Windows paths and quoting ──────────────────────────────────
+
+function cliSpec(line) {
+  const outcome = parseSourceText(line);
+  assert.equal(outcome.specs.length, 1, `expected one spec from: ${line}`);
+  return outcome.specs[0];
+}
+
+test('shellSplit keeps backslashes in Windows paths', () => {
+  const spec = cliSpec('claude mcp add fs -- npx -y server C:\\work\\bin');
+  assert.deepEqual(spec.args, ['-y', 'server', 'C:\\work\\bin']);
+
+  const trailing = cliSpec('claude mcp add fs -- npx C:\\work\\bin\\');
+  assert.deepEqual(trailing.args, ['C:\\work\\bin\\']);
+
+  const quoted = cliSpec("claude mcp add fs -- node 'C:\\work\\bin\\'");
+  assert.deepEqual(quoted.args, ['C:\\work\\bin\\']);
+
+  const unc = cliSpec("claude mcp add fs -- node '\\\\server\\share\\file.js'");
+  assert.deepEqual(unc.args, ['\\\\server\\share\\file.js']);
+});
+
+test('a trailing backslash only continues a command when another line follows', () => {
+  const continued = cliSpec('claude mcp add fs -- npx \\\n  -y server');
+  assert.deepEqual(continued.args, ['-y', 'server']);
+});
+
+test('shellSplit still honours quotes and real escapes', () => {
+  const quoted = cliSpec('claude mcp add fs -- node "C:\\Program Files\\tool.exe"');
+  assert.deepEqual(quoted.args, ['C:\\Program Files\\tool.exe']);
+
+  const single = cliSpec("claude mcp add fs -- node 'C:\\raw\\path'");
+  assert.deepEqual(single.args, ['C:\\raw\\path'], 'single quotes are fully literal');
+
+  const escapedSpace = cliSpec('claude mcp add fs -- node C:\\work\\my\\ tool');
+  assert.deepEqual(escapedSpace.args, ['C:\\work\\my tool'], 'backslash-space still escapes');
+
+  const escapedQuote = cliSpec('claude mcp add fs -- node "a\\"b"');
+  assert.deepEqual(escapedQuote.args, ['a"b'], 'backslash-quote still escapes inside quotes');
+
+  const literalBackslash = cliSpec('claude mcp add fs -- node "a\\nb"');
+  assert.deepEqual(literalBackslash.args, ['a\\nb'], 'a non-escapable pair keeps its backslash');
+
+  const documented = cliSpec(
+    'claude mcp add --transport stdio --env API_KEY=sk-test my-server -- npx -y @acme/mcp-server',
+  );
+  assert.equal(documented.name, 'my-server');
+  assert.equal(documented.command, 'npx');
+  assert.deepEqual(documented.args, ['-y', '@acme/mcp-server']);
+  assert.deepEqual(documented.env, { API_KEY: 'sk-test' });
+});
+
+test('shellSplit keeps empty quoted arguments without dropping neighbours', () => {
+  const spec = cliSpec('claude mcp add fs -- node a "" b');
+  assert.deepEqual(spec.args, ['a', '', 'b']);
+});
+
+// ── URL fetching: stream bounds, redirects, deadline, concurrency ──────────
+
+test('bounds URL response reads and cancels the oversized stream', async () => {
+  let canceled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1).fill(32));
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  await withFetch(
+    async () => new Response(body, { headers: { 'content-type': 'text/plain' } }),
+    async () => {
+      const outcome = await parseUrlSource('https://93.184.216.34/config');
+      assert.equal(outcome.source, 'web');
+      assert.ok(outcome.warnings.some((warning) => warning.includes('已截断')));
+      assert.ok(outcome.warningDetails.some((item) => item.key === 'parse.truncated'));
+      assert.equal(canceled, true);
+    },
+  );
+});
+
+test('rejects private URL targets before fetching', async () => {
+  let called = false;
+  await withFetch(
+    async () => {
+      called = true;
+      return new Response('unexpected');
+    },
+    async () => {
+      const outcome = await parseUrlSource('http://127.0.0.1:8080/config');
+      assert.equal(outcome.specs.length, 0);
+      assert.ok(outcome.warnings.some((warning) => warning.includes('目标地址属于')));
+      assert.equal(called, false);
+      const mapped = await parseUrlSource('http://[::ffff:127.0.0.1]:8080/config');
+      assert.equal(mapped.specs.length, 0);
+      assert.ok(mapped.warnings.some((warning) => warning.includes('目标地址属于')));
+    },
+  );
+});
+
+test('validates redirect targets instead of following into private networks', async () => {
+  const requested = [];
+  await withFetch(
+    async (url) => {
+      requested.push(String(url));
+      return new Response(null, { status: 302, headers: { location: 'http://10.0.0.5/config' } });
+    },
+    async () => {
+      const outcome = await parseUrlSource('https://93.184.216.34/config');
+      assert.equal(outcome.specs.length, 0);
+      assert.ok(outcome.warnings.some((warning) => warning.includes('重定向目标不允许')));
+      assert.ok(outcome.warnings.some((warning) => warning.includes('目标地址属于')));
+      assert.deepEqual(requested, ['https://93.184.216.34/config']);
+    },
+  );
+});
+
+test('the whole redirect chain shares one deadline instead of per-hop timeouts', async () => {
+  const signals = [];
+  await withFetch(
+    async (url, init) => {
+      signals.push(init?.signal);
+      return new Response(null, {
+        status: 302,
+        headers: { location: `https://93.184.216.34/hop-${signals.length}` },
+      });
+    },
+    async () => {
+      const outcome = await parseUrlSource('https://93.184.216.34/config');
+      assert.equal(outcome.specs.length, 0);
+      assert.ok(
+        outcome.warnings.some((warning) => warning.includes('重定向次数超过上限')),
+        'the redirect cap must trip before the deadline',
+      );
+    },
+  );
+  assert.equal(signals.length, 6, 'expected the initial request plus five redirect hops');
+  assert.ok(
+    signals.every((signal) => signal instanceof AbortSignal),
+    'every hop must carry an abort signal so the shared deadline can fire',
+  );
+});
+
+test('IP-literal targets skip the DNS re-check and still fetch exactly once', async () => {
+  const requested = [];
+  await withFetch(
+    async (url) => {
+      requested.push(String(url));
+      return new Response('{"mcpServers":{"a":{"command":"node"}}}', {
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+    async () => {
+      const outcome = await parseUrlSource('https://93.184.216.34/config');
+      assert.equal(outcome.source, 'web');
+      assert.equal(outcome.specs.length, 1);
+      assert.equal(outcome.specs[0].source, 'web');
+    },
+  );
+  assert.deepEqual(requested, ['https://93.184.216.34/config']);
+});
+
+test('the user-agent follows the packaged version and is sent on every hop', async () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const agents = [];
+  await withFetch(
+    async (url, init) => {
+      agents.push(init?.headers?.['user-agent']);
+      return new Response('nothing here', { headers: { 'content-type': 'text/plain' } });
+    },
+    async () => {
+      await parseUrlSource('https://93.184.216.34/config');
+    },
+  );
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0], `dsh-mcp-installer/${pkg.version}`);
+});
+
+test('the fetch limiter is queue-based and never exceeds two concurrent fetches', async () => {
+  let concurrent = 0;
+  let peak = 0;
+  const gates = [];
+  await withFetch(
+    async () => {
+      concurrent += 1;
+      peak = Math.max(peak, concurrent);
+      await new Promise((resolveGate) => gates.push(resolveGate));
+      concurrent -= 1;
+      return new Response('nothing here', { headers: { 'content-type': 'text/plain' } });
+    },
+    async () => {
+      const calls = Array.from({ length: 6 }, () => parseUrlSource('https://93.184.216.34/config'));
+      await drainGates(gates, Promise.all(calls));
+      const outcomes = await Promise.all(calls);
+      assert.equal(outcomes.length, 6);
+      assert.ok(peak <= 2, `at most 2 fetches may run at once, saw ${peak}`);
+      assert.equal(
+        outcomes.filter(wasRateLimited).length,
+        0,
+        'queued callers must be admitted, not refused',
+      );
+    },
+  );
+  assert.equal(concurrent, 0, 'every slot must be released');
+});
+
+test('an overflowing fetch queue returns a readable note instead of hanging', async () => {
+  const gates = [];
+  await withFetch(
+    async () => {
+      await new Promise((resolveGate) => gates.push(resolveGate));
+      return new Response('nothing here', { headers: { 'content-type': 'text/plain' } });
+    },
+    async () => {
+      const calls = Array.from({ length: 11 }, () => parseUrlSource('https://93.184.216.34/config'));
+      const refused = await calls[10];
+      assert.equal(refused.specs.length, 0);
+      assert.equal(wasRateLimited(refused), true, 'an overflowing queue must say so');
+      assert.ok(
+        refused.warnings.some((warning) => warning.includes('请求过于频繁')),
+        'the refusal must be readable in Chinese',
+      );
+
+      await drainGates(gates, Promise.all(calls.slice(0, 10)));
+      const admitted = await Promise.all(calls.slice(0, 10));
+      assert.equal(
+        admitted.filter(wasRateLimited).length,
+        0,
+        'admitted callers must not be refused',
+      );
+    },
+  );
+});
+
+// ── unrepresentable VS Code / Codex fields ─────────────────────────────────
+
+test('VS Code `inputs` are reported but do not block parsing', () => {
+  const outcome = parseSourceText(
+    JSON.stringify(
+      {
+        inputs: [{ id: 'token', type: 'promptString', description: 'API token' }],
+        servers: {
+          docs: {
+            type: 'http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { Authorization: '${input:token}' },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  assert.equal(outcome.specs.length, 1, 'the spec must still parse');
+  const detail = outcome.warningDetails.find((item) => item.key === 'parse.vscodeInputs');
+  assert.ok(detail, 'inputs must be reported');
+  assert.ok(detail.message.includes('token'), 'the referenced input id must be listed');
+});
+
+test('a declared-but-unreferenced VS Code `inputs` block is still reported', () => {
+  const outcome = parseSourceText(
+    JSON.stringify({
+      inputs: [{ id: 'token', type: 'promptString' }],
+      servers: { docs: { command: 'npx', args: ['-y', 'server'] } },
+    }),
+  );
+  assert.equal(outcome.specs.length, 1);
+  assert.equal(
+    parseKeys(outcome).includes('parse.vscodeInputsDeclared'),
+    true,
+    'an inputs block must never be silently ignored',
+  );
+});
+
+test('VS Code ${...} variables are reported with their names', () => {
+  const outcome = parseSourceText(
+    JSON.stringify({
+      servers: {
+        fs: {
+          type: 'stdio',
+          command: 'node',
+          args: ['${workspaceFolder}/server.js'],
+          env: { HOME_DIR: '${env:HOME}', ROOT: '${workspaceFolderBasename}' },
+        },
+      },
+    }),
+  );
+  assert.equal(outcome.specs.length, 1);
+  const detail = outcome.warningDetails.find((item) => item.key === 'parse.vscodeVariables');
+  assert.ok(detail, 'VS Code variables must be reported');
+  for (const variable of ['${workspaceFolder}', '${env:HOME}', '${workspaceFolderBasename}']) {
+    assert.ok(detail.message.includes(variable), `${variable} must appear in the note`);
   }
 });
 
-test('assessSpecs keeps `__proto__` as an own server-name key', () => {
-  const risks = assessSpecs([
-    { name: '__proto__', transport: 'stdio', command: 'node', source: 'paste' },
-  ]);
-  assert.equal(Object.getPrototypeOf(risks), Object.prototype);
-  assert.equal(Object.hasOwn(risks, '__proto__'), true);
-  assert.equal(risks.__proto__.level, 'none');
+test('Codex env_file is reported so the user can add env by hand', () => {
+  const outcome = parseSourceText('[mcp_servers.docs]\ncommand = "npx"\nenv_file = ".env.local"\n');
+  assert.equal(outcome.specs.length, 1);
+  const detail = outcome.warningDetails.find((item) => item.key === 'parse.envFileUnsupported');
+  assert.ok(detail, 'env_file must be reported');
+  assert.equal(detail.params.file, '.env.local');
+  assert.equal(detail.params.name, 'docs');
 });
 
-test('risk: sse and missing command/url are blocked', () => {
-  assert.equal(
-    assessSpec({ name: 'sse', transport: 'sse', url: 'https://x.test/sse', source: 'paste' }).level,
-    'blocked',
+test('unrepresentable-field hints stay quiet on plain configurations', () => {
+  const outcome = parseSourceText(
+    JSON.stringify({ mcpServers: { fs: { command: 'npx', args: ['-y', 'server'] } } }),
   );
-  assert.equal(
-    assessSpec({ name: 'empty', transport: 'stdio', source: 'paste' }).level,
-    'blocked',
-  );
+  assert.equal(outcome.specs.length, 1);
+  assert.deepEqual(outcome.warnings, [], 'a clean config must produce no notes');
+  assert.deepEqual(outcome.warningDetails, []);
 });
 
-test('risk: plain-HTTP remote endpoint is high risk, localhost is a warning', () => {
-  const remote = assessSpec({
-    name: 'remote',
-    transport: 'streamable-http',
-    url: 'http://mcp.example.com/mcp',
-    source: 'web',
-  });
-  assert.equal(remote.level, 'high');
-  const local = assessSpec({
-    name: 'local',
-    transport: 'streamable-http',
-    url: 'http://127.0.0.1:3000/mcp',
-    source: 'web',
-  });
-  assert.equal(local.level, 'warning');
-  assert.equal(local.requiresAcknowledgement, false);
+// ── catalog completeness ───────────────────────────────────────────────────
+
+test('every parse.* catalog key is complete in both languages', () => {
+  const keys = catalogKeys().filter(isParseKey);
+  assert.ok(keys.length > 0, 'the parse catalog must not be empty');
+  for (const key of keys) {
+    const entry = messageEntry(key);
+    assert.ok(entry, `${key} is missing`);
+    assert.notEqual(entry.zh.trim(), '', `${key} needs zh`);
+    assert.notEqual(entry.en.trim(), '', `${key} needs en`);
+    assert.doesNotMatch(entry.en, HAN, `${key}'s English text must not contain Chinese`);
+    assert.notEqual(entry.zh, entry.en, `${key} looks untranslated`);
+  }
 });
 
-test('risk: credentials are surfaced by key name', () => {
-  const risk = assessSpec({
+test('the notes a failed parse reports are all real catalog keys', () => {
+  const deepInlineTable = '{a='.repeat(5000) + '1' + '}'.repeat(5000);
+  const sources = [
+    '',
+    'no mcp here',
+    '```json\n{bad json\n```',
+    '```toml\n[mcp_servers.x]\nenv = ' + deepInlineTable + '\n```',
+    '```yaml\nmcpServers: [\n```',
+    'claude mcp add\n',
+    'claude mcp add --transport\n',
+    'claude mcp add ok\n',
+    'claude mcp add-json bad {oops\n',
+    'claude mcp add ok --bearer-token-env-var TOKEN -- node main.js\n',
+    'claude mcp add --env novalue ok -- node main.js\n',
+    '```json\n{"mcpServers":{"dup":{"command":"node"}}}\n```\n\n```json\n{"mcpServers":{"dup":{"command":"node"}}}\n```\n',
+    JSON.stringify({ mcpServers: {} }),
+    JSON.stringify({ servers: {} }),
+    JSON.stringify({ mcpServers: { 'bad name!': { command: 'node' } } }),
+    JSON.stringify({ mcpServers: { ok: { args: ['x'] } } }),
+    JSON.stringify({
+      mcpServers: { ok: { command: 'node c:\\a b', cwd: '/tmp', autoApprove: [] } },
+    }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', transport: 'pigeon' } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', env: 'A=1\nB' } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', env: ['no-pair'] } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', env: { A: { deep: 1 } } } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', env: 5 } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', args: [{ a: 1 }] } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', args: 'a b' } } }),
+    JSON.stringify({ mcpServers: { ok: { command: 'node', args: 5 } } }),
+    '[mcp_servers.docs]\ncommand = "npx"\nenv_file = ".env"\n',
+    JSON.stringify({ servers: { a: { command: 'node', args: ['${workspaceFolder}/x'] } } }),
+    JSON.stringify({ inputs: [{ id: 't' }], servers: { a: { command: 'node' } } }),
+    JSON.stringify({
+      servers: { a: { command: 'node', env: { T: '${input:tok}' } } },
+      inputs: [{ id: 'tok' }],
+    }),
+  ];
+
+  const emitted = new Set();
+  for (const source of sources) {
+    const outcome = parseSourceText(source);
+    assert.equal(outcome.warningDetails.length, outcome.warnings.length);
+    for (const key of parseKeys(outcome)) emitted.add(key);
+  }
+
+  const expected = [
+    'parse.notFound',
+    'parse.emptyInput',
+    'parse.duplicateName',
+    'parse.blockInvalidJson',
+    'parse.blockInvalidYaml',
+    'parse.blockInvalidToml',
+    'parse.emptyContainer',
+    'parse.argsUnsupported',
+    'parse.argsSerialized',
+    'parse.argsSplit',
+    'parse.mapUnsupported',
+    'parse.mapNoPairs',
+    'parse.mapValueSerialized',
+    'parse.unknownTransport',
+    'parse.nameSanitized',
+    'parse.commandSplit',
+    'parse.cwdIgnored',
+    'parse.autoApproveIgnored',
+    'parse.cliMissingName',
+    'parse.cliNoTarget',
+    'parse.envFileUnsupported',
+    'parse.vscodeVariables',
+  ];
+  const missing = expected.filter((key) => !emitted.has(key));
+  assert.deepEqual(missing, [], 'these notes were never produced by the corpus');
+
+  for (const key of emitted) {
+    assert.ok(isParseKey(key), `${key} must live in the parse namespace`);
+    const entry = messageEntry(key);
+    assert.ok(entry, `${key} is missing from the catalog`);
+    assert.notEqual(entry.zh.trim(), '', `${key} needs Chinese text`);
+    assert.notEqual(entry.en.trim(), '', `${key} needs English text`);
+  }
+});
+
+test('parse: multiline TOML arrays, inline tables, and triple-quoted strings', () => {
+  const toml = `
+[mcp_servers.fs]
+command = "npx"
+args = [
+  "-y", # trailing comment inside multiline array
+  "@modelcontextprotocol/server-filesystem",
+  ".",
+]
+env = {
+  ROOT_DIR = '''
+C:\\work\\mcp
+line2
+''',
+  GREETING = """
+hello \\
+world"""
+}
+`;
+  const result = parseSourceText(toml);
+  assert.equal(result.specs.length, 1);
+  assert.deepEqual(result.specs[0], {
+    name: 'fs',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
+    env: {
+      ROOT_DIR: 'C:\\work\\mcp\nline2\n',
+      GREETING: 'hello world',
+    },
+    source: 'paste',
+  });
+});
+
+test('parse: DSH cordis.patch.yml paste preserves !!js expressions', () => {
+  const patch = `
+- insert:
+    - id: mcp-github
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: github
+        transport: stdio
+        command: npx
+        args:
+          - -y
+          - "@modelcontextprotocol/server-github"
+        env:
+          GITHUB_TOKEN: !!js process.env.GITHUB_TOKEN
+`;
+  const result = parseSourceText(patch);
+  assert.equal(result.specs.length, 1);
+  assert.deepEqual(result.specs[0], {
     name: 'github',
     transport: 'stdio',
     command: 'npx',
     args: ['-y', '@modelcontextprotocol/server-github'],
-    env: { GITHUB_TOKEN: 'secret' },
+    env: { GITHUB_TOKEN: '!!js process.env.GITHUB_TOKEN' },
     source: 'paste',
   });
-  assert.deepEqual(risk.credentialKeys, ['GITHUB_TOKEN']);
-  assert.ok(risk.reasons.some((reason) => reason.includes('凭证')));
 });
 
-test('validateSpec rejects unknown fields and bad names', () => {
-  assert.throws(() =>
-    validateSpec({ name: 'ok', transport: 'stdio', command: 'node', source: 'paste', extra: 1 }),
-  );
-  assert.throws(() => validateSpec({ name: 'bad name!', transport: 'stdio', command: 'node', source: 'paste' }));
-  assert.throws(() => validateSpec({ name: 'x', transport: 'stdio', source: 'paste' }));
-});
-
-test('validateSpec preserves special env and header keys', () => {
-  const spec = validateSpec({
-    name: 'special-keys',
+test('parse: Zed context_servers object and nested command.path shape', () => {
+  const zed = JSON.stringify({
+    context_servers: {
+      postgres: {
+        command: {
+          path: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-postgres'],
+          env: { DATABASE_URL: 'postgresql://localhost/db' },
+        },
+        settings: {},
+      },
+      docs: {
+        url: 'https://docs.example.com/mcp',
+      },
+    },
+  });
+  const result = parseSourceText(zed);
+  assert.equal(result.specs.length, 2);
+  assert.deepEqual(result.specs[0], {
+    name: 'postgres',
     transport: 'stdio',
-    command: 'node',
-    env: JSON.parse('{"__proto__":"env-value"}'),
-    headers: JSON.parse('{"__proto__":"header-value"}'),
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-postgres'],
+    env: { DATABASE_URL: 'postgresql://localhost/db' },
     source: 'paste',
   });
-  assert.equal(Object.hasOwn(spec.env, '__proto__'), true);
-  assert.equal(spec.env.__proto__, 'env-value');
-  assert.equal(Object.hasOwn(spec.headers, '__proto__'), true);
-  assert.equal(spec.headers.__proto__, 'header-value');
-});
-
-test('install rejects conflicts from other composed Loader layers', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'mcpi-conflict-'));
-  try {
-    const profileDir = join(root, 'profiles', 'demo');
-    mkdirSync(profileDir, { recursive: true });
-    const profilePatch = join(profileDir, 'cordis.patch.yml');
-    const entries = [
-      {
-        options: {
-          id: 'mcp-remote',
-          name: '@deepseek-ai/dsh-mcp-client',
-          config: { serverName: 'remote', transport: 'stdio', command: 'node' },
-        },
-      },
-    ];
-    const ctx = {
-      webServer: { register: () => () => {}, getOrigin: () => 'http://127.0.0.1' },
-      effect: () => () => {},
-      get(name) {
-        if (name === 'profileContext') {
-          return { name: 'demo', dir: profileDir, patchPath: profilePatch, home: root };
-        }
-        if (name === 'loader') return { entries: () => entries };
-        return undefined;
-      },
-    };
-    const result = await installIntoProfile(
-      ctx,
-      [{ name: 'remote', transport: 'stdio', command: 'node', source: 'paste' }],
-      [],
-    );
-    assert.equal(result.ok, false);
-    assert.match(result.message, /服务器名 "remote" 已存在/);
-    assert.equal(existsSync(profilePatch), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('renders and scans MCP rows without disturbing an existing patch', () => {
-  const existing = `# user patch
-- id: ui-chat
-  name: "@deepseek-ai/dsh-client-ui-chat"
-  config:
-    transcriptView: standard
-- insert:
-    - id: mcp-existing
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: existing
-        transport: stdio
-        command: node
-        args: []
-        env:
-          TOKEN: !!js process.env.TOKEN
-`;
-  const before = scanPatchText(existing);
-  assert.equal(before.ok, true);
-  assert.deepEqual(before.servers, [{ id: 'mcp-existing', serverName: 'existing' }]);
-
-  const block = renderInsertBlock(
-    [
-      {
-        name: 'filesystem',
-        transport: 'stdio',
-        command: 'npx',
-        args: ['-y', '@modelcontextprotocol/server-filesystem'],
-        env: { ALLOWED_DIRS: 'C:\\work' },
-        source: 'paste',
-      },
-      {
-        name: 'docs',
-        transport: 'streamable-http',
-        url: 'https://mcp.example.com/mcp',
-        headers: { Authorization: 'Bearer token' },
-        source: 'web',
-      },
-    ],
-    new Date('2026-01-01T00:00:00.000Z'),
-  );
-  const next = composePatch(existing, block);
-  const after = scanPatchText(next);
-  assert.equal(after.ok, true);
-  assert.deepEqual(
-    after.servers.map((server) => server.serverName).sort(),
-    ['docs', 'existing', 'filesystem'],
-  );
-  assert.ok(after.ids.has('mcp-filesystem'));
-  assert.ok(after.ids.has('mcp-docs'));
-  // The original rows are untouched.
-  assert.match(next, /ui-chat/);
-  assert.match(next, /!!js process\.env\.TOKEN/);
-});
-
-test('appends to an empty patch marker', () => {
-  const next = composePatch('[]\n', renderInsertBlock([{ name: 'a', transport: 'stdio', command: 'node', source: 'paste' }]));
-  const scan = scanPatchText(next);
-  assert.equal(scan.ok, true);
-  assert.deepEqual(scan.servers, [{ id: 'mcp-a', serverName: 'a' }]);
-});
-
-test('updates and deletes a profile MCP row while preserving unrelated YAML and secrets', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'mcpi-crud-'));
-  try {
-    const profileDir = join(root, 'profiles', 'demo');
-    mkdirSync(profileDir, { recursive: true });
-    const profilePatch = join(profileDir, 'cordis.patch.yml');
-    const original = `# Keep this profile comment.
-- insert:
-    - id: mcp-crud
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: crud
-        transport: stdio
-        command: node
-        args: ["server.js"]
-        env:
-          TOKEN: !!js process.env.MCP_TOKEN
-- id: ui-chat
-  name: "@deepseek-ai/dsh-client-ui-chat"
-  config:
-    transcriptView: standard
-`;
-    writeFileSync(profilePatch, original);
-    const ctx = {
-      get(name) {
-        if (name === 'profileContext') {
-          return { name: 'demo', dir: profileDir, patchPath: profilePatch, home: root };
-        }
-        return undefined;
-      },
-    };
-
-    const highRisk = await updateProfileServer(
-      ctx,
-      'mcp-crud',
-      'crud',
-      { name: 'crud', transport: 'stdio', command: 'untrusted-mcp', source: 'paste' },
-      [],
-    );
-    assert.equal(highRisk.ok, false);
-    assert.equal(highRisk.acknowledgementRequired, true);
-    assert.equal(readFileSync(profilePatch, 'utf8'), original);
-
-    const update = await updateProfileServer(
-      ctx,
-      'mcp-crud',
-      'crud',
-      { name: 'crud', transport: 'stdio', command: 'node', args: ['new-server.js'], source: 'paste' },
-      [],
-    );
-    assert.equal(update.ok, true, update.message);
-    const updated = readFileSync(profilePatch, 'utf8');
-    assert.match(updated, /# Keep this profile comment\./);
-    assert.match(updated, /transcriptView: standard/);
-    assert.match(updated, /args:\n\s+- new-server\.js/);
-    assert.match(updated, /TOKEN: !!js process\.env\.MCP_TOKEN/);
-    assert.deepEqual(scanPatchText(updated).servers, [{ id: 'mcp-crud', serverName: 'crud' }]);
-
-    const remove = await deleteProfileServer(ctx, 'mcp-crud', 'crud');
-    assert.equal(remove.ok, true, remove.message);
-    const afterDelete = readFileSync(profilePatch, 'utf8');
-    assert.doesNotMatch(afterDelete, /serverName: crud/);
-    assert.match(afterDelete, /# Keep this profile comment\./);
-    assert.match(afterDelete, /transcriptView: standard/);
-    assert.match(afterDelete, /- insert: \[\]/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('CRUD refuses inherited, stale, duplicated and malformed profile targets', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'mcpi-crud-guard-'));
-  try {
-    const profileDir = join(root, 'profiles', 'demo');
-    mkdirSync(profileDir, { recursive: true });
-    const profilePatch = join(profileDir, 'cordis.patch.yml');
-    writeFileSync(profilePatch, '- id: unrelated\n  name: other\n');
-    const entries = [
-      { options: { id: 'mcp-home', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'home' } } },
-    ];
-    const ctx = {
-      get(name) {
-        if (name === 'profileContext') return { name: 'demo', dir: profileDir, patchPath: profilePatch, home: root };
-        if (name === 'loader') return { entries: () => entries };
-        return undefined;
-      },
-    };
-    const inherited = await deleteProfileServer(ctx, 'mcp-home', 'home');
-    assert.equal(inherited.ok, false);
-    assert.match(inherited.message, /home 或 bundle/);
-
-    writeFileSync(
-      profilePatch,
-      `- insert:\n    - id: mcp-dup\n      name: "@deepseek-ai/dsh-mcp-client"\n      config: { serverName: dup, transport: stdio, command: node }\n    - id: mcp-dup\n      name: "@deepseek-ai/dsh-mcp-client"\n      config: { serverName: dup, transport: stdio, command: node }\n`,
-    );
-    const duplicate = await deleteProfileServer(ctx, 'mcp-dup', 'dup');
-    assert.equal(duplicate.ok, false);
-    assert.match(duplicate.message, /重复或已变化/);
-
-    writeFileSync(profilePatch, '- insert: [invalid\n');
-    const malformed = await deleteProfileServer(ctx, 'mcp-home', 'home');
-    assert.equal(malformed.ok, false);
-    assert.match(malformed.message, /格式无效/);
-
-    writeFileSync(
-      profilePatch,
-      `- id: mcp-override\n  name: "@deepseek-ai/dsh-mcp-client"\n  config: { serverName: override, transport: stdio, command: node }\n`,
-    );
-    const override = await deleteProfileServer(ctx, 'mcp-override', 'override');
-    assert.equal(override.ok, false);
-    assert.match(override.message, /找不到/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('lists live MCP servers with layers, state and registered tools', () => {
-  const root = mkdtempSync(join(tmpdir(), 'mcpi-installed-'));
-  try {
-    const profileDir = join(root, 'profiles', 'demo');
-    mkdirSync(profileDir, { recursive: true });
-    const profilePatch = join(profileDir, 'cordis.patch.yml');
-    writeFileSync(
-      profilePatch,
-      `- insert:
-    - id: mcp-a
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: a
-        transport: stdio
-        command: node
-        args: ["x.js"]
-        env:
-          TOKEN: secret
-`,
-    );
-    const homePatch = join(root, 'cordis.patch.yml');
-    writeFileSync(
-      homePatch,
-      `- insert:
-    - id: mcp-b
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: b
-        transport: streamable-http
-        url: https://example.com/mcp
-        headers:
-          Authorization: Bearer token
-`,
-    );
-    const entries = [
-      {
-        options: {
-          id: 'mcp-a',
-          name: '@deepseek-ai/dsh-mcp-client',
-          config: {
-            serverName: 'a',
-            transport: 'stdio',
-            command: 'node',
-            args: ['x.js'],
-            env: { TOKEN: 'secret' },
-          },
-        },
-        fiber: { state: 2 },
-      },
-      {
-        options: {
-          id: 'mcp-b',
-          name: '@deepseek-ai/dsh-mcp-client',
-          config: {
-            serverName: 'b',
-            transport: 'streamable-http',
-            url: 'https://example.com/mcp',
-            headers: { Authorization: 'Bearer token' },
-          },
-        },
-        fiber: { state: 1 },
-      },
-      { options: { id: 'other', name: 'some-other-plugin' } },
-    ];
-    const ctx = {
-      webServer: { register: () => () => {}, getOrigin: () => 'http://127.0.0.1' },
-      effect: () => () => {},
-      get(name) {
-        if (name === 'profileContext') {
-          return { name: 'demo', dir: profileDir, patchPath: profilePatch, home: root };
-        }
-        if (name === 'loader') return { entries: () => entries };
-        if (name === 'tools') {
-          return {
-            schemas: () => [
-              { name: 'mcp__a__ping' },
-              { name: 'mcp__a__echo' },
-              { name: 'other_tool' },
-            ],
-          };
-        }
-        return undefined;
-      },
-    };
-
-    const result = readInstalledServers(ctx);
-    assert.equal(result.ok, true);
-    assert.equal(result.file, profilePatch);
-    assert.equal(result.homeFile, homePatch);
-    assert.equal(result.toolsAvailable, true);
-    assert.deepEqual(result.servers.map((server) => server.serverName), ['a', 'b']);
-
-    const a = result.servers[0];
-    assert.equal(a.layer, 'profile');
-    assert.equal(a.active, true);
-    assert.equal(a.command, 'node');
-    assert.deepEqual(a.args, ['x.js']);
-    assert.deepEqual(a.envKeys, ['TOKEN']);
-    assert.equal(a.toolCount, 2);
-    assert.deepEqual(a.tools, ['mcp__a__echo', 'mcp__a__ping']);
-    assert.equal(a.editable, true);
-
-    const b = result.servers[1];
-    assert.equal(b.layer, 'home');
-    assert.equal(b.active, false);
-    assert.equal(b.url, 'https://example.com/mcp');
-    assert.deepEqual(b.headerKeys, ['Authorization']);
-    assert.equal(b.toolCount, 0);
-    assert.equal(b.editable, false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  assert.equal(result.specs[1].url, 'https://docs.example.com/mcp');
 });

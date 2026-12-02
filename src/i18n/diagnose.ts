@@ -55,12 +55,4 @@ export const diagnoseMessages: MessageCatalog = {
     zh: '服务器返回了 {status}，请检查地址、路径与鉴权 header。',
     en: 'The server returned {status}. Check the URL, path and authentication headers.',
   },
-  'diagnose.stopped': {
-    zh: '测试已中止。',
-    en: 'The probe was stopped.',
-  },
-  'diagnose.detailLabel': {
-    zh: '运行输出',
-    en: 'Runtime output',
-  },
 };

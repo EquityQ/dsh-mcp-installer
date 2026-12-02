@@ -61,13 +61,7 @@ export function resolveLang(header: string | string[] | undefined | null): Lang 
     if (token === 'zh' || token.startsWith('zh-')) return 'zh';
     if (token === 'en' || token.startsWith('en-')) return 'en';
   }
-  if (tokens.includes('*')) return 'zh';
   return 'zh';
-}
-
-/** Normalize an arbitrary value into a supported language. */
-export function asLang(value: unknown): Lang {
-  return value === 'en' ? 'en' : 'zh';
 }
 
 /** Build a translator for one language. Missing keys fall back to the other language, then the key. */
