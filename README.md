@@ -20,7 +20,7 @@ dsh plugin --profile web add dsh-mcp-installer
 You can also pin or track a version:
 
 ```bash
-dsh plugin --profile web add dsh-mcp-installer@1.3.0
+dsh plugin --profile web add dsh-mcp-installer@1.3.1
 dsh plugin --profile web add dsh-mcp-installer@latest
 ```
 

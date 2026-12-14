@@ -910,12 +910,21 @@ function readToolNames(
 ): string[] | undefined {
   try {
     const tools = ctx.get('tools') as ToolRegistryFace | undefined;
-    if (!tools || typeof tools.schemas !== 'function') return undefined;
-    return tools
-      .schemas()
-      .map((schema) => (typeof schema.name === 'string' ? schema.name : ''))
+    if (!tools) return undefined;
+    const list =
+      typeof tools.getAll === 'function'
+        ? tools.getAll()
+        : typeof tools.schemas === 'function'
+          ? tools.schemas()
+          : undefined;
+    if (!Array.isArray(list)) return undefined;
+    return list
+      .map((entry) => (typeof entry?.name === 'string' ? entry.name : ''))
       .filter((name) => name !== '');
   } catch (error) {
+    if (error instanceof Error && error.name === 'ToolRegistryUnavailableError') {
+      return undefined;
+    }
     warnings.push(t.t('config.toolsReadFailed', { detail: errorMessage(error) }));
     return undefined;
   }

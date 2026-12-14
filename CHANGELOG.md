@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3.1]
+
+### Fixed
+
+- Fixed "Cross-origin request rejected" (`拒绝跨源请求`) errors on DSH 0.3+:
+  registered all HTTP routes with `auth: 'required'`, accepted `webServer`'s
+  admitted owner `Peer` and `ctx.connection.admit(req)`, enforced owner-only
+  access, preserved legacy `connection.requestRejection(req)` fallback for
+  DSH 0.2.x, and returned distinct localized 401/403/503 responses.
+- Fixed MCP tool count detection on DSH 0.3+ by supporting `ctx.tools.getAll()`
+  alongside legacy `ctx.tools.schemas()`, and quietly handling
+  `ToolRegistryUnavailableError` when no root tool registry is mounted.
+
+### Changed
+
+- Simplified the Settings UI following minimalist principles: unified the top
+  header and tab bar, condensed the profile status bar to a single quiet line,
+  streamlined the installed-servers toolbar and table layout, hid irrelevant
+  empty detail fields, trimmed verbose explanatory copy across English and
+  Chinese, and removed duplicate controls.
+- Set `credentials: 'same-origin'` and `cache: 'no-store'` on Client API
+  requests.
+
 ## [1.3.0]
 
 ### Added

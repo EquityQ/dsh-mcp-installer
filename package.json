@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-installer",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "MCP installer settings page for DeepSeek Harness: paste or import an MCP configuration, edit and review it, test the connection, then write the servers into the current profile's cordis.patch.yml with backups and rollback.",
   "license": "MIT",
   "repository": {

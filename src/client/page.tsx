@@ -1,15 +1,10 @@
 /**
- * The Settings → "dsh-mcp-installer" page.
+ * Minimalist Settings → "dsh-mcp-installer" page.
  *
  * Two views:
- *  - Installed: every live `@deepseek-ai/dsh-mcp-client` row composed into the
- *    profile (profile patch / home patch / bundle layers), with transport,
- *    target, source layer, connection state and registered MCP tools.
- *  - Install new: the wizard state machine
- *    idle → parsing → preview → installing → done | error.
- *
- * The page owns only view state; parsing, risk assessment, Loader inspection
- * and writing all run in the Host half over the plugin's same-origin routes.
+ *  - Installed: live MCP servers with search, filters, inline details,
+ *    connection probing, enable/disable, editing, backups and export.
+ *  - Install: paste / file / URL → editable safety preview → write.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
@@ -40,7 +35,6 @@ import {
   filterInstalledServers,
   formatTarget,
   isRiskAssessment,
-  layerCountSummary,
   nameWasNormalized,
   request,
   sourceLabel,
@@ -75,7 +69,6 @@ import {
   PreviewTableRow,
   ProbePanel,
   ResultCard,
-  SectionHead,
   StatusPill,
   StatusStrip,
   StepBar,
@@ -117,7 +110,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  /** The expectHash the next write should use; refreshed from `/status`. */
   const expectHash = useRef<string | undefined>(undefined);
 
   const loadStatus = useCallback(() => {
@@ -261,7 +253,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
     );
   }, []);
 
-  /** Re-run the Host safety review for a given set of specs. */
   const assessSpecs = useCallback(
     async (specs: McpServerSpec[]) => {
       setReassessing(true);
@@ -344,7 +335,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
             ...row,
             draft,
             spec,
-            // Any edit clears acknowledgement so consent remains bound to the exact spec.
             ack: changed ? false : row.ack,
           };
         });
@@ -417,7 +407,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
     pendingAck.length === 0 &&
     invalidDraftCount === 0;
 
-  /** Poll `/servers` until every freshly written server is active. */
   const pollActivation = useCallback(
     (names: string[]) => {
       if (pollTimer.current !== undefined) clearTimeout(pollTimer.current);
@@ -457,7 +446,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
     [loadServers],
   );
 
-  /** Record a write conflict so the UI can offer "retry against the new file". */
   const noteConflict = useCallback(
     (reason: unknown, action: ConflictState['action']): boolean => {
       if (!(reason instanceof ApiError)) return false;
@@ -552,52 +540,41 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
   return (
     <div className="mcpi-root">
       <style>{CSS}</style>
-      <header className="mcpi-header">
-        <div className="mcpi-headerText">
+      <header className="mcpi-topBar">
+        <div className="mcpi-titleGroup">
           <h2 className="mcpi-title">
             <Icon name="plug" className="mcpi-titleIcon" />
             {t('title')}
           </h2>
-          <p className="mcpi-intro">{t('intro')}</p>
+          {status.value?.profile && (
+            <span className="mcpi-profilePill">{status.value.profile}</span>
+          )}
         </div>
-        <button
-          type="button"
-          className="mcpi-iconButton"
-          onClick={refreshAll}
-          disabled={installed.loading}
-          title={t('refresh')}
-          aria-label={t('refresh')}
-        >
-          <Icon name="refresh" className={installed.loading ? 'mcpi-spin' : undefined} />
-          <span>{installed.loading ? t('refreshing') : t('refresh')}</span>
-        </button>
+        <div className="mcpi-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'installed'}
+            className={`mcpi-tab${tab === 'installed' ? ' mcpi-tabActive' : ''}`}
+            onClick={() => setTab('installed')}
+          >
+            <span>{t('tabsInstalled')}</span>
+            <span className="mcpi-tabBadge">{installed.data?.servers.length ?? '·'}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'install'}
+            className={`mcpi-tab${tab === 'install' ? ' mcpi-tabActive' : ''}`}
+            onClick={() => setTab('install')}
+          >
+            <Icon name="plus" />
+            <span>{t('tabsInstall')}</span>
+          </button>
+        </div>
       </header>
 
       <StatusStrip t={t} status={status} />
-
-      <div className="mcpi-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'installed'}
-          className={`mcpi-tab${tab === 'installed' ? ' mcpi-tabActive' : ''}`}
-          onClick={() => setTab('installed')}
-        >
-          <Icon name="server" />
-          <span>{t('tabsInstalled')}</span>
-          <span className="mcpi-tabBadge">{installed.data?.servers.length ?? '·'}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'install'}
-          className={`mcpi-tab${tab === 'install' ? ' mcpi-tabActive' : ''}`}
-          onClick={() => setTab('install')}
-        >
-          <Icon name="plus" />
-          <span>{t('tabsInstall')}</span>
-        </button>
-      </div>
 
       {tab === 'installed' ? (
         <InstalledPanel
@@ -609,16 +586,14 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
         />
       ) : (
         <>
-          <StepBar t={t} step={wizardStep} />
-
           {phase === 'idle' && (
             <div className="mcpi-card">
-              <SectionHead
-                icon="server"
-                title={t('pasteTitle')}
-                hint={t('pasteHint')}
-                aside={<span className="mcpi-charCount">{fill(t, 'charCount', { n: text.length })}</span>}
-              />
+              <div className="mcpi-toolbar">
+                <StepBar t={t} step={wizardStep} />
+                {text.length > 0 && (
+                  <span className="mcpi-charCount">{fill(t, 'charCount', { n: text.length })}</span>
+                )}
+              </div>
               <textarea
                 className="mcpi-textarea"
                 spellCheck={false}
@@ -627,7 +602,11 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
                 onChange={(event) => setText(event.target.value)}
               />
               <div className="mcpi-inline">
-                <button type="button" className="mcpi-button" onClick={() => fileRef.current?.click()}>
+                <button
+                  type="button"
+                  className="mcpi-button mcpi-small"
+                  onClick={() => fileRef.current?.click()}
+                >
                   <Icon name="file" />
                   {t('fileButton')}
                 </button>
@@ -639,7 +618,6 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
                   onChange={pickFile}
                 />
                 {fileName && <span className="mcpi-hint">{fileName}</span>}
-                <span className="mcpi-hint">{t('fileHint')}</span>
                 <span className="mcpi-spacer" />
                 <button type="button" className="mcpi-button mcpi-primary" onClick={parseText}>
                   {t('parseText')}
@@ -648,8 +626,8 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
 
               <div className="mcpi-divider" />
 
-              <SectionHead icon="link" title={t('urlTitle')} hint={t('urlLabel')} />
-              <div className="mcpi-inline">
+              <div className="mcpi-urlRow">
+                <Icon name="link" />
                 <input
                   className="mcpi-input"
                   type="url"
@@ -677,24 +655,49 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
 
           {(phase === 'preview' || phase === 'installing') && (
             <div className="mcpi-card">
-              <SectionHead
-                icon="alert"
-                title={t('reviewTitle')}
-                hint={t('reviewHint')}
-                aside={
-                  <div className="mcpi-statChips">
-                    <span className="mcpi-stat">
-                      {fill(t, 'previewSummary', {
-                        n: rows.length,
-                        h: highRiskCount,
-                        b: blockedCount,
-                      })}
-                    </span>
-                    <span className="mcpi-stat mcpi-statMuted">{sourceLabel(t, source)}</span>
-                    {reassessing && <span className="mcpi-stat mcpi-statMuted">{t('reassessing')}</span>}
+              <div className="mcpi-toolbar">
+                <div className="mcpi-toolbarLeft">
+                  <StepBar t={t} step={wizardStep} />
+                  <span className="mcpi-statLine">
+                    {fill(t, 'previewSummary', {
+                      n: rows.length,
+                      h: highRiskCount,
+                      b: blockedCount,
+                    })}
+                  </span>
+                  <span className="mcpi-stat mcpi-statMuted">{sourceLabel(t, source)}</span>
+                </div>
+                {rows.length > 0 && (
+                  <div className="mcpi-toolbarRight">
+                    <button
+                      type="button"
+                      className="mcpi-button mcpi-small"
+                      onClick={() => setAllIncluded(true)}
+                    >
+                      {t('selectAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="mcpi-button mcpi-small"
+                      onClick={() => setAllIncluded(false)}
+                    >
+                      {t('clearAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="mcpi-iconButton mcpi-tinyButton"
+                      onClick={() => {
+                        void reassess();
+                      }}
+                      disabled={phase === 'installing' || reassessing}
+                      title={reassessing ? t('reassessing') : t('reassess')}
+                      aria-label={t('reassess')}
+                    >
+                      <Icon name="refresh" className={reassessing ? 'mcpi-spin' : undefined} />
+                    </button>
                   </div>
-                }
-              />
+                )}
+              </div>
 
               {conflict && (
                 <ConflictBanner
@@ -710,7 +713,9 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
 
               {warnings.length > 0 && (
                 <details className="mcpi-warnBox">
-                  <summary className="mcpi-warnTitle">{t('warningsMore')}</summary>
+                  <summary className="mcpi-warnTitle">
+                    {fill(t, 'warningsMore', { n: warnings.length })}
+                  </summary>
                   <ul className="mcpi-warnList">
                     {warnings.map((warning, index) => (
                       <li key={`${index}-${warning.slice(0, 24)}`}>{warning}</li>
@@ -727,34 +732,19 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
                 </div>
               ) : (
                 <>
-                  <div className="mcpi-toolbar">
-                    <div className="mcpi-inline">
-                      <button
-                        type="button"
-                        className="mcpi-button mcpi-small"
-                        onClick={() => setAllIncluded(true)}
-                      >
-                        {t('selectAll')}
-                      </button>
-                      <button
-                        type="button"
-                        className="mcpi-button mcpi-small"
-                        onClick={() => setAllIncluded(false)}
-                      >
-                        {t('clearAll')}
-                      </button>
-                    </div>
-                    {blockedIncluded.length > 0 && <p className="mcpi-errorText">{t('blockedHint')}</p>}
-                    {pendingAck.length > 0 && <p className="mcpi-warnText">{t('highRiskHint')}</p>}
-                    {invalidDraftCount > 0 && <p className="mcpi-errorText">{t('nameIssuesHint')}</p>}
-                  </div>
+                  {blockedIncluded.length > 0 && (
+                    <p className="mcpi-errorText">{t('blockedHint')}</p>
+                  )}
+                  {pendingAck.length > 0 && <p className="mcpi-warnText">{t('highRiskHint')}</p>}
+                  {invalidDraftCount > 0 && (
+                    <p className="mcpi-errorText">{t('nameIssuesHint')}</p>
+                  )}
                   <div className="mcpi-tableWrap">
                     <table className="mcpi-table mcpi-previewTable">
                       <thead>
                         <tr>
                           <th className="mcpi-colInclude">{t('colInclude')}</th>
                           <th>{t('colName')}</th>
-                          <th>{t('colTransport')}</th>
                           <th>{t('colTarget')}</th>
                           <th>{t('colRisk')}</th>
                           <th className="mcpi-colChevron" />
@@ -785,48 +775,40 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
                       </tbody>
                     </table>
                   </div>
-
-                  <StrategyPicker t={t} value={strategy} onChange={setStrategy} />
                 </>
               )}
 
-              <div className="mcpi-actions">
-                <button
-                  type="button"
-                  className="mcpi-button"
-                  onClick={() => {
-                    void reassess();
-                  }}
-                  disabled={phase === 'installing' || reassessing || rows.length === 0}
-                  title={t('reassess')}
-                  aria-label={t('reassess')}
-                >
-                  <Icon name="refresh" className={reassessing ? 'mcpi-spin' : undefined} />
-                  {reassessing ? t('reassessing') : t('reassess')}
-                </button>
-                <button
-                  type="button"
-                  className="mcpi-button"
-                  onClick={resetWizard}
-                  disabled={phase === 'installing'}
-                >
-                  {t('backToEdit')}
-                </button>
-                <button
-                  type="button"
-                  className="mcpi-button mcpi-primary"
-                  onClick={() => void install()}
-                  disabled={!canInstall || phase === 'installing'}
-                >
-                  {phase === 'installing' ? (
-                    <>
-                      <span className="mcpi-spinner mcpi-spinnerSmall" aria-hidden="true" />
-                      {t('installing')}
-                    </>
-                  ) : (
-                    t('installButton')
-                  )}
-                </button>
+              <div className="mcpi-previewFooter">
+                {rows.length > 0 ? (
+                  <StrategyPicker t={t} value={strategy} onChange={setStrategy} />
+                ) : (
+                  <span />
+                )}
+                <div className="mcpi-actions">
+                  <button
+                    type="button"
+                    className="mcpi-button"
+                    onClick={resetWizard}
+                    disabled={phase === 'installing'}
+                  >
+                    {t('backToEdit')}
+                  </button>
+                  <button
+                    type="button"
+                    className="mcpi-button mcpi-primary"
+                    onClick={() => void install()}
+                    disabled={!canInstall || phase === 'installing'}
+                  >
+                    {phase === 'installing' ? (
+                      <>
+                        <span className="mcpi-spinner mcpi-spinnerSmall" aria-hidden="true" />
+                        {t('installing')}
+                      </>
+                    ) : (
+                      t('installButton')
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -864,7 +846,10 @@ export function McpInstallerPage(props: McpInstallerPageProps) {
 
           {phase === 'error' && (
             <div className="mcpi-card mcpi-error">
-              <SectionHead icon="alert" title={t('errorTitle')} kind="error" />
+              <div className="mcpi-inline">
+                <Icon name="alert" />
+                <strong className="mcpi-errorText">{t('errorTitle')}</strong>
+              </div>
               <p className="mcpi-errorText mcpi-preWrap">{error}</p>
               <div className="mcpi-actions">
                 <button
@@ -917,9 +902,9 @@ function InstalledPanel({
   const [probe, setProbe] = useState<
     { spec: McpServerSpec; key: string; installed: { id: string; serverName: string } } | undefined
   >();
-  const [showBackups, setShowBackups] = useState(false);
-  const [showExport, setShowExport] = useState(false);
+  const [subPanel, setSubPanel] = useState<'none' | 'backups' | 'export'>('none');
   const currentHash = status.value?.hash;
+  const backupCount = status.value?.backups.length ?? 0;
 
   const noteConflict = (
     reason: unknown,
@@ -1123,140 +1108,110 @@ function InstalledPanel({
   );
 
   const activeCount = servers.filter((server) => server.active).length;
-  const disabledCount = servers.filter((server) => server.disabled).length;
   const toolTotal = servers.reduce((sum, server) => sum + server.toolCount, 0);
-  const layerCounts = status.value?.layerCounts;
+  const distinctLayers = useMemo(() => new Set(servers.map((server) => server.layer)).size, [servers]);
+
+  const statSummary = useMemo(() => {
+    if (servers.length === 0) return '';
+    const parts = [fill(t, 'summaryActive', { n: activeCount })];
+    if (state.data?.toolsAvailable && toolTotal > 0) {
+      parts.push(fill(t, 'summaryTools', { n: toolTotal }));
+    }
+    return parts.join(' · ');
+  }, [activeCount, servers.length, state.data?.toolsAvailable, t, toolTotal]);
 
   return (
     <section className="mcpi-card">
-      <SectionHead
-        icon="server"
-        title={t('installedTitle')}
-        hint={t('installedSubtitle')}
-        aside={
-          <div className="mcpi-inline">
-            <button
-              type="button"
-              className="mcpi-iconButton"
-              onClick={() => setShowBackups((value) => !value)}
-              title={t('backupTitle')}
-              aria-label={t('backupTitle')}
-              aria-expanded={showBackups}
-            >
-              <Icon name="history" />
-              <span>{t('backupButton')}</span>
-            </button>
-            <button
-              type="button"
-              className="mcpi-iconButton"
-              onClick={() => setShowExport((value) => !value)}
-              title={t('exportTitle')}
-              aria-label={t('exportTitle')}
-              aria-expanded={showExport}
-            >
-              <Icon name="download" />
-              <span>{t('exportButton')}</span>
-            </button>
-            <button
-              type="button"
-              className="mcpi-iconButton"
-              onClick={onRefresh}
-              disabled={state.loading}
-              title={t('refresh')}
-              aria-label={t('refresh')}
-            >
-              <Icon name="refresh" className={state.loading ? 'mcpi-spin' : undefined} />
-              <span>{state.loading ? t('refreshing') : t('refresh')}</span>
-            </button>
-          </div>
-        }
-      />
-
-      {showBackups && (
-        <BackupsPanel
-          t={t}
-          hash={currentHash}
-          onClose={() => setShowBackups(false)}
-          onChanged={onRefresh}
-        />
-      )}
-      {showExport && <ExportPanel t={t} onClose={() => setShowExport(false)} />}
-
       <div className="mcpi-toolbar">
-        <label className="mcpi-search">
-          <Icon name="search" />
-          <input
-            type="search"
-            value={query}
-            spellCheck={false}
-            placeholder={t('searchPlaceholder')}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
-        <div className="mcpi-statChips">
-          <span className="mcpi-stat">{fill(t, 'summaryServers', { n: servers.length })}</span>
-          <span className={`mcpi-stat ${activeCount > 0 ? 'mcpi-statOk' : ''}`}>
-            {fill(t, 'summaryActive', { n: activeCount })}
-          </span>
-          {disabledCount > 0 && (
-            <span className="mcpi-stat mcpi-statMuted">
-              {fill(t, 'summaryDisabled', { n: disabledCount })}
-            </span>
+        <div className="mcpi-toolbarLeft">
+          {servers.length > 0 && (
+            <>
+              <label className="mcpi-search">
+                <Icon name="search" />
+                <input
+                  type="search"
+                  value={query}
+                  spellCheck={false}
+                  placeholder={t('searchPlaceholder')}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </label>
+              {(distinctLayers > 1 || layerFilter !== 'all') && (
+                <select
+                  className="mcpi-select"
+                  aria-label={t('colLayer')}
+                  value={layerFilter}
+                  onChange={(event) => setLayerFilter(event.target.value as InstalledLayerFilter)}
+                >
+                  <option value="all">{t('filterLayerAll')}</option>
+                  <option value="profile">{t('layerProfile')}</option>
+                  <option value="home">{t('layerHome')}</option>
+                  <option value="bundle">{t('layerBundle')}</option>
+                </select>
+              )}
+              <select
+                className="mcpi-select"
+                aria-label={t('colStatus')}
+                value={statusFilter}
+                onChange={(event) => setStatusFilter(event.target.value as InstalledStatusFilter)}
+              >
+                <option value="all">{t('filterStatusAll')}</option>
+                <option value="active">{t('filterStatusActive')}</option>
+                <option value="inactive">{t('filterStatusInactive')}</option>
+                <option value="disabled">{t('filterStatusDisabled')}</option>
+              </select>
+            </>
           )}
-          <span className="mcpi-stat">{fill(t, 'summaryTools', { n: toolTotal })}</span>
+          {statSummary && <span className="mcpi-statLine">{statSummary}</span>}
+        </div>
+        <div className="mcpi-toolbarRight">
+          <button
+            type="button"
+            className={`mcpi-iconButton${subPanel === 'backups' ? ' mcpi-iconButtonActive' : ''}`}
+            onClick={() => setSubPanel((current) => (current === 'backups' ? 'none' : 'backups'))}
+            title={t('backupTitle')}
+            aria-label={t('backupTitle')}
+            aria-expanded={subPanel === 'backups'}
+          >
+            <Icon name="history" />
+            <span>
+              {t('backupButton')}
+              {backupCount > 0 ? ` (${backupCount})` : ''}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`mcpi-iconButton${subPanel === 'export' ? ' mcpi-iconButtonActive' : ''}`}
+            onClick={() => setSubPanel((current) => (current === 'export' ? 'none' : 'export'))}
+            title={t('exportTitle')}
+            aria-label={t('exportTitle')}
+            aria-expanded={subPanel === 'export'}
+          >
+            <Icon name="download" />
+            <span>{t('exportButton')}</span>
+          </button>
+          <button
+            type="button"
+            className="mcpi-iconButton"
+            onClick={onRefresh}
+            disabled={state.loading}
+            title={t('refresh')}
+            aria-label={t('refresh')}
+          >
+            <Icon name="refresh" className={state.loading ? 'mcpi-spin' : undefined} />
+          </button>
         </div>
       </div>
 
-      {layerCounts && (
-        <p className="mcpi-hint">
-          {t('layerCountsLabel')}: {layerCountSummary(layerCounts, t)}
-        </p>
+      {subPanel === 'backups' && (
+        <BackupsPanel
+          t={t}
+          hash={currentHash}
+          onClose={() => setSubPanel('none')}
+          onChanged={onRefresh}
+        />
       )}
-
-      {servers.length > 0 && (
-        <div className="mcpi-filterBar">
-          <div className="mcpi-filterGroup" role="group" aria-label={t('colLayer')}>
-            {(
-              [
-                ['all', t('filterLayerAll')],
-                ['profile', t('layerProfile')],
-                ['home', t('layerHome')],
-                ['bundle', t('layerBundle')],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className={`mcpi-filterPill${layerFilter === value ? ' mcpi-filterPillActive' : ''}`}
-                aria-pressed={layerFilter === value}
-                onClick={() => setLayerFilter(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="mcpi-filterGroup" role="group" aria-label={t('colStatus')}>
-            {(
-              [
-                ['all', t('filterStatusAll')],
-                ['active', t('filterStatusActive')],
-                ['inactive', t('filterStatusInactive')],
-                ['disabled', t('filterStatusDisabled')],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className={`mcpi-filterPill${statusFilter === value ? ' mcpi-filterPillActive' : ''}`}
-                aria-pressed={statusFilter === value}
-                onClick={() => setStatusFilter(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      {subPanel === 'export' && <ExportPanel t={t} onClose={() => setSubPanel('none')} />}
 
       {conflict && (
         <ConflictBanner
@@ -1271,9 +1226,6 @@ function InstalledPanel({
         />
       )}
 
-      {state.data && !state.data.toolsAvailable && (
-        <p className="mcpi-hint">{t('toolsUnavailable')}</p>
-      )}
       {state.error && (
         <p className="mcpi-errorText">
           {t('installedError')}: {state.error}
@@ -1281,7 +1233,9 @@ function InstalledPanel({
       )}
       {state.data && state.data.warnings.length > 0 && (
         <details className="mcpi-warnBox">
-          <summary className="mcpi-warnTitle">{t('warningsMore')}</summary>
+          <summary className="mcpi-warnTitle">
+            {fill(t, 'warningsMore', { n: state.data.warnings.length })}
+          </summary>
           <ul className="mcpi-warnList">
             {state.data.warnings.map((warning, index) => (
               <li key={`${index}-${warning.slice(0, 24)}`}>{warning}</li>
@@ -1301,7 +1255,6 @@ function InstalledPanel({
         <div className="mcpi-empty">
           <Icon name="server" className="mcpi-emptyIcon" />
           <div className="mcpi-emptyTitle">{t('emptyInstalled')}</div>
-          <p className="mcpi-hint">{t('emptyInstalledHint')}</p>
           <button type="button" className="mcpi-button mcpi-primary" onClick={onGoInstall}>
             <Icon name="plus" />
             {t('goInstall')}
@@ -1319,7 +1272,6 @@ function InstalledPanel({
             <thead>
               <tr>
                 <th className="mcpi-colNameSticky">{t('colName')}</th>
-                <th>{t('colTransport')}</th>
                 <th>{t('colTarget')}</th>
                 <th>{t('colLayer')}</th>
                 <th className="mcpi-colNum">{t('colTools')}</th>
@@ -1333,6 +1285,12 @@ function InstalledPanel({
                 const isOpen = expanded === server.id;
                 const dimmed = !server.active || server.disabled;
                 const probeSpec = specFromInstalled(server);
+                const targetText = formatTarget(server);
+                const shortTools = (server.tools ?? []).map((name) =>
+                  name.startsWith(`mcp__${server.serverName}__`)
+                    ? name.slice(`mcp__${server.serverName}__`.length)
+                    : name,
+                );
                 return (
                   <Fragment key={server.id}>
                     <tr
@@ -1356,15 +1314,12 @@ function InstalledPanel({
                             <span className="mcpi-badge mcpi-badgeMuted">{t('disabledBadge')}</span>
                           )}
                         </div>
-                        <div className="mcpi-meta">{server.id}</div>
                       </td>
                       <td>
-                        <TransportBadge transport={server.transport} />
-                      </td>
-                      <td>
-                        <code className="mcpi-code mcpi-target" title={formatTarget(server)}>
-                          {formatTarget(server)}
-                        </code>
+                        <div className="mcpi-targetCell" title={targetText}>
+                          <TransportBadge transport={server.transport} />
+                          <span className="mcpi-target">{targetText}</span>
+                        </div>
                       </td>
                       <td>
                         <LayerBadge t={t} layer={server.layer} />
@@ -1402,61 +1357,63 @@ function InstalledPanel({
                     </tr>
                     {isOpen && (
                       <tr className="mcpi-detailRow">
-                        <td colSpan={8}>
+                        <td colSpan={7}>
                           <div className="mcpi-detailGrid">
                             <DetailItem label={t('serverId')}>
                               <code className="mcpi-code">{server.id}</code>
                             </DetailItem>
-                            <DetailItem label={t('colTransport')}>
-                              <TransportBadge transport={server.transport} />
-                            </DetailItem>
-                            <DetailItem label={t('colLayer')}>
-                              <LayerBadge t={t} layer={server.layer} />
-                            </DetailItem>
-                            <DetailItem label={t('commandLabel')}>
-                              <code className="mcpi-code">{server.command ?? t('none')}</code>
-                            </DetailItem>
-                            <DetailItem label={t('urlField')}>
-                              <code className="mcpi-code mcpi-breakable">
-                                {server.url ?? t('none')}
-                              </code>
-                            </DetailItem>
-                            <DetailItem label={t('argsLabel')}>
-                              <ChipRow values={server.args ?? []} empty={t('noArgs')} mono />
-                            </DetailItem>
-                            <DetailItem label={t('envKeysLabel')}>
-                              <ChipRow values={server.envKeys} empty={t('noEnv')} />
-                            </DetailItem>
-                            <DetailItem label={t('headerKeysLabel')}>
-                              <ChipRow values={server.headerKeys} empty={t('noHeaders')} />
-                            </DetailItem>
-                            <DetailItem label={t('toolsLabel')}>
-                              <ChipRow
-                                values={(server.tools ?? []).map((name) =>
-                                  name.startsWith(`mcp__${server.serverName}__`)
-                                    ? name.slice(`mcp__${server.serverName}__`.length)
-                                    : name,
+                            {server.transport === 'stdio' ? (
+                              <>
+                                {server.command && (
+                                  <DetailItem label={t('commandLabel')}>
+                                    <code className="mcpi-code">{server.command}</code>
+                                  </DetailItem>
                                 )}
-                                empty={t('noTools')}
-                                tone="tool"
-                              />
-                            </DetailItem>
+                                {server.args && server.args.length > 0 && (
+                                  <DetailItem label={t('argsLabel')}>
+                                    <ChipRow values={server.args} empty={t('noArgs')} mono />
+                                  </DetailItem>
+                                )}
+                                {server.envKeys.length > 0 && (
+                                  <DetailItem label={t('envKeysLabel')}>
+                                    <ChipRow values={server.envKeys} empty={t('noEnv')} />
+                                  </DetailItem>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                {server.url && (
+                                  <DetailItem label={t('urlField')}>
+                                    <code className="mcpi-code mcpi-breakable">{server.url}</code>
+                                  </DetailItem>
+                                )}
+                                {server.headerKeys.length > 0 && (
+                                  <DetailItem label={t('headerKeysLabel')}>
+                                    <ChipRow values={server.headerKeys} empty={t('noHeaders')} />
+                                  </DetailItem>
+                                )}
+                              </>
+                            )}
+                            {shortTools.length > 0 && (
+                              <DetailItem label={t('toolsLabel')}>
+                                <ChipRow values={shortTools} empty={t('noTools')} tone="tool" />
+                              </DetailItem>
+                            )}
                           </div>
-                          <p
-                            className={`mcpi-hint ${
-                              server.active ? 'mcpi-hintOk' : 'mcpi-hintWarn'
-                            }`}
-                          >
-                            {server.disabled
-                              ? t('disabledHint')
-                              : server.active
-                                ? t('activeHint')
-                                : t('inactiveHint')}
-                          </p>
+                          {!server.active && !server.disabled && (
+                            <p className="mcpi-hint mcpi-hintWarn" style={{ marginTop: 8 }}>
+                              {t('inactiveHint')}
+                            </p>
+                          )}
+                          {!server.editable && (
+                            <p className="mcpi-hint" style={{ marginTop: 6 }}>
+                              {t('readOnlyLayer')}
+                            </p>
+                          )}
                           <div className="mcpi-editActions">
                             <button
                               type="button"
-                              className="mcpi-button"
+                              className="mcpi-button mcpi-small"
                               onClick={(event) => {
                                 event.stopPropagation();
                                 probeServer(server);
@@ -1468,14 +1425,15 @@ function InstalledPanel({
                               <Icon name="play" />
                               {t('testConnection')}
                             </button>
-                            {server.editable && server.layer === 'profile' &&
+                            {server.editable &&
+                              server.layer === 'profile' &&
                               (server.transport === 'stdio' ||
                                 server.transport === 'streamable-http') && (
                                 <>
                                   {editing?.id === server.id ? (
                                     <button
                                       type="button"
-                                      className="mcpi-button"
+                                      className="mcpi-button mcpi-small"
                                       onClick={(event) => {
                                         event.stopPropagation();
                                         setEditing(undefined);
@@ -1488,7 +1446,7 @@ function InstalledPanel({
                                   ) : (
                                     <button
                                       type="button"
-                                      className="mcpi-button"
+                                      className="mcpi-button mcpi-small"
                                       onClick={(event) => {
                                         event.stopPropagation();
                                         startEdit(server);
@@ -1500,7 +1458,7 @@ function InstalledPanel({
                                   )}
                                   <button
                                     type="button"
-                                    className="mcpi-button mcpi-dangerButton"
+                                    className="mcpi-button mcpi-small mcpi-dangerButton"
                                     onClick={(event) => {
                                       event.stopPropagation();
                                       void deleteServer(server);
@@ -1516,13 +1474,14 @@ function InstalledPanel({
                           {server.editable &&
                             server.layer === 'profile' &&
                             editing?.id === server.id &&
-                            (server.transport === 'stdio' || server.transport === 'streamable-http') && (
+                            (server.transport === 'stdio' ||
+                              server.transport === 'streamable-http') && (
                               <div className="mcpi-editForm">
                                 <div className="mcpi-editHeading">
                                   <strong>
                                     {t('editTitle')}: {server.serverName}
                                   </strong>
-                                  <span className="mcpi-muted">{server.transport}</span>
+                                  <TransportBadge transport={server.transport} />
                                 </div>
                                 {server.transport === 'stdio' ? (
                                   <>
@@ -1537,14 +1496,14 @@ function InstalledPanel({
                                       />
                                     </label>
                                     <label className="mcpi-field">
-                                      <span>{t('argsLabel')}</span>
+                                      <span>{t('draftArgs')}</span>
                                       <textarea
                                         value={editing.args}
                                         onChange={(event) =>
                                           mutateEditing({ args: event.target.value })
                                         }
                                         disabled={editing.saving}
-                                        rows={3}
+                                        rows={2}
                                       />
                                     </label>
                                   </>
@@ -1567,43 +1526,57 @@ function InstalledPanel({
                                         ? t('draftEnv')
                                         : t('draftHeaders')}
                                     </span>
+                                    {editing.existingKeys.length > 0 && (
+                                      <span className="mcpi-hint">{t('editMapHint')}</span>
+                                    )}
                                   </div>
-                                  <p className="mcpi-hint">{t('editMapHint')}</p>
-                                  {editing.existingKeys.length === 0 ? (
-                                    <p className="mcpi-hint">
-                                      {editing.transport === 'stdio'
-                                        ? t('noEnv')
-                                        : t('noHeaders')}
-                                    </p>
-                                  ) : (
-                                    editing.existingKeys.map((key) => {
-                                      const removed = editing.removeKeys.includes(key);
-                                      const toEnv = editing.toEnvKeys.includes(key);
-                                      const replacing = Object.hasOwn(editing.replaceValues, key);
-                                      const replaceVal = editing.replaceValues[key] ?? '';
-                                      const omitReplace = () =>
-                                        Object.fromEntries(
-                                          Object.entries(editing.replaceValues).filter(
-                                            ([k]) => k !== key,
-                                          ),
-                                        );
-                                      return (
-                                        <div key={key} className="mcpi-mapRow">
-                                          <code
-                                            className={`mcpi-code${
-                                              removed ? ' mcpi-mapRowRemoved' : ''
-                                            }`}
+                                  {editing.existingKeys.map((key) => {
+                                    const removed = editing.removeKeys.includes(key);
+                                    const toEnv = editing.toEnvKeys.includes(key);
+                                    const replacing = Object.hasOwn(editing.replaceValues, key);
+                                    const replaceVal = editing.replaceValues[key] ?? '';
+                                    const omitReplace = () =>
+                                      Object.fromEntries(
+                                        Object.entries(editing.replaceValues).filter(
+                                          ([k]) => k !== key,
+                                        ),
+                                      );
+                                    return (
+                                      <div key={key} className="mcpi-mapRow">
+                                        <code
+                                          className={`mcpi-code${
+                                            removed ? ' mcpi-mapRowRemoved' : ''
+                                          }`}
+                                        >
+                                          {key}
+                                        </code>
+                                        {removed ? (
+                                          <button
+                                            type="button"
+                                            className="mcpi-button mcpi-small"
+                                            disabled={editing.saving}
+                                            onClick={() =>
+                                              mutateEditing({
+                                                removeKeys: editing.removeKeys.filter(
+                                                  (item) => item !== key,
+                                                ),
+                                              })
+                                            }
                                           >
-                                            {key}
-                                          </code>
-                                          {removed ? (
+                                            {t('editMapUndo')}
+                                          </button>
+                                        ) : toEnv ? (
+                                          <>
+                                            <span className="mcpi-meta mcpi-metaOk">
+                                              {t('editMapToEnv')}
+                                            </span>
                                             <button
                                               type="button"
                                               className="mcpi-button mcpi-small"
                                               disabled={editing.saving}
                                               onClick={() =>
                                                 mutateEditing({
-                                                  removeKeys: editing.removeKeys.filter(
+                                                  toEnvKeys: editing.toEnvKeys.filter(
                                                     (item) => item !== key,
                                                   ),
                                                 })
@@ -1611,141 +1584,121 @@ function InstalledPanel({
                                             >
                                               {t('editMapUndo')}
                                             </button>
-                                          ) : toEnv ? (
-                                            <>
-                                              <span className="mcpi-meta mcpi-metaOk">
-                                                {t('editMapToEnv')}
-                                              </span>
-                                              <button
-                                                type="button"
-                                                className="mcpi-button mcpi-small"
-                                                disabled={editing.saving}
-                                                onClick={() =>
-                                                  mutateEditing({
-                                                    toEnvKeys: editing.toEnvKeys.filter(
-                                                      (item) => item !== key,
-                                                    ),
-                                                  })
-                                                }
-                                              >
-                                                {t('editMapUndo')}
-                                              </button>
-                                            </>
-                                          ) : replacing ? (
-                                            <>
-                                              <input
-                                                className="mcpi-input mcpi-miniInput"
-                                                type={
-                                                  revealed[`replace:${key}`] ? 'text' : 'password'
-                                                }
-                                                value={replaceVal}
-                                                placeholder={t('editMapNewPlaceholder')}
-                                                spellCheck={false}
-                                                disabled={editing.saving}
-                                                aria-label={key}
-                                                onChange={(event) =>
-                                                  mutateEditing({
-                                                    replaceValues: Object.fromEntries([
-                                                      ...Object.entries(editing.replaceValues),
-                                                      [key, event.target.value],
-                                                    ]),
-                                                  })
-                                                }
-                                              />
-                                              <button
-                                                type="button"
-                                                className="mcpi-iconButton mcpi-tinyButton"
-                                                disabled={editing.saving}
-                                                title={
-                                                  revealed[`replace:${key}`]
-                                                    ? t('hideValue')
-                                                    : t('showValue')
-                                                }
-                                                aria-label={
-                                                  revealed[`replace:${key}`]
-                                                    ? t('hideValue')
-                                                    : t('showValue')
-                                                }
-                                                onClick={() =>
-                                                  setRevealed({
-                                                    ...revealed,
-                                                    [`replace:${key}`]: !revealed[`replace:${key}`],
-                                                  })
-                                                }
-                                              >
-                                                <Icon
-                                                  name={
-                                                    revealed[`replace:${key}`] ? 'eyeOff' : 'eye'
-                                                  }
-                                                />
-                                              </button>
-                                              <button
-                                                type="button"
-                                                className="mcpi-button mcpi-small"
-                                                disabled={editing.saving}
-                                                onClick={() =>
-                                                  mutateEditing({ replaceValues: omitReplace() })
-                                                }
-                                              >
-                                                {t('editMapUndo')}
-                                              </button>
-                                            </>
-                                          ) : (
-                                            <>
-                                              <span className="mcpi-hint">{t('editMapKeep')}</span>
-                                              <button
-                                                type="button"
-                                                className="mcpi-button mcpi-small"
-                                                disabled={editing.saving}
-                                                onClick={() =>
-                                                  mutateEditing({
-                                                    toEnvKeys: [...editing.toEnvKeys, key],
-                                                    replaceValues: omitReplace(),
-                                                  })
-                                                }
-                                              >
-                                                <Icon name="key" />
-                                                {t('editMapToEnv')}
-                                              </button>
-                                              <button
-                                                type="button"
-                                                className="mcpi-button mcpi-small"
-                                                disabled={editing.saving}
-                                                onClick={() =>
-                                                  mutateEditing({
-                                                    replaceValues: Object.fromEntries([
-                                                      ...Object.entries(editing.replaceValues),
-                                                      [key, ''],
-                                                    ]),
-                                                  })
-                                                }
-                                              >
-                                                {t('editMapReplace')}
-                                              </button>
-                                            </>
-                                          )}
-                                          {!removed && (
+                                          </>
+                                        ) : replacing ? (
+                                          <>
+                                            <input
+                                              className="mcpi-input mcpi-miniInput"
+                                              type={
+                                                revealed[`replace:${key}`] ? 'text' : 'password'
+                                              }
+                                              value={replaceVal}
+                                              placeholder={t('editMapNewPlaceholder')}
+                                              spellCheck={false}
+                                              disabled={editing.saving}
+                                              aria-label={key}
+                                              onChange={(event) =>
+                                                mutateEditing({
+                                                  replaceValues: Object.fromEntries([
+                                                    ...Object.entries(editing.replaceValues),
+                                                    [key, event.target.value],
+                                                  ]),
+                                                })
+                                              }
+                                            />
                                             <button
                                               type="button"
-                                              className="mcpi-button mcpi-small mcpi-dangerButton"
+                                              className="mcpi-iconButton mcpi-tinyButton"
+                                              disabled={editing.saving}
+                                              title={
+                                                revealed[`replace:${key}`]
+                                                  ? t('hideValue')
+                                                  : t('showValue')
+                                              }
+                                              aria-label={
+                                                revealed[`replace:${key}`]
+                                                  ? t('hideValue')
+                                                  : t('showValue')
+                                              }
+                                              onClick={() =>
+                                                setRevealed({
+                                                  ...revealed,
+                                                  [`replace:${key}`]: !revealed[`replace:${key}`],
+                                                })
+                                              }
+                                            >
+                                              <Icon
+                                                name={
+                                                  revealed[`replace:${key}`] ? 'eyeOff' : 'eye'
+                                                }
+                                              />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="mcpi-button mcpi-small"
+                                              disabled={editing.saving}
+                                              onClick={() =>
+                                                mutateEditing({ replaceValues: omitReplace() })
+                                              }
+                                            >
+                                              {t('editMapUndo')}
+                                            </button>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <span className="mcpi-hint">{t('editMapKeep')}</span>
+                                            <button
+                                              type="button"
+                                              className="mcpi-button mcpi-small"
                                               disabled={editing.saving}
                                               onClick={() =>
                                                 mutateEditing({
-                                                  removeKeys: [...editing.removeKeys, key],
-                                                  toEnvKeys: editing.toEnvKeys.filter(
-                                                    (item) => item !== key,
-                                                  ),
+                                                  toEnvKeys: [...editing.toEnvKeys, key],
                                                   replaceValues: omitReplace(),
                                                 })
                                               }
                                             >
-                                              {t('editMapRemove')}
+                                              <Icon name="key" />
+                                              {t('editMapToEnv')}
                                             </button>
-                                          )}
-                                        </div>
-                                      );
-                                    })
-                                  )}
+                                            <button
+                                              type="button"
+                                              className="mcpi-button mcpi-small"
+                                              disabled={editing.saving}
+                                              onClick={() =>
+                                                mutateEditing({
+                                                  replaceValues: Object.fromEntries([
+                                                    ...Object.entries(editing.replaceValues),
+                                                    [key, ''],
+                                                  ]),
+                                                })
+                                              }
+                                            >
+                                              {t('editMapReplace')}
+                                            </button>
+                                          </>
+                                        )}
+                                        {!removed && (
+                                          <button
+                                            type="button"
+                                            className="mcpi-button mcpi-small mcpi-dangerButton"
+                                            disabled={editing.saving}
+                                            onClick={() =>
+                                              mutateEditing({
+                                                removeKeys: [...editing.removeKeys, key],
+                                                toEnvKeys: editing.toEnvKeys.filter(
+                                                  (item) => item !== key,
+                                                ),
+                                                replaceValues: omitReplace(),
+                                              })
+                                            }
+                                          >
+                                            {t('editMapRemove')}
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                   <EntryTable
                                     t={t}
                                     title={t('editMapAdded')}
@@ -1801,7 +1754,6 @@ function InstalledPanel({
                                     }
                                   />
                                 </div>
-                                <p className="mcpi-hint">{t('secretsPreserved')}</p>
                                 {editing.acknowledgementRequired && (
                                   <label className="mcpi-ack">
                                     <input
@@ -1817,11 +1769,13 @@ function InstalledPanel({
                                     {t('ack')}
                                   </label>
                                 )}
-                                {editing.error && <p className="mcpi-errorText">{editing.error}</p>}
+                                {editing.error && (
+                                  <p className="mcpi-errorText">{editing.error}</p>
+                                )}
                                 <div className="mcpi-editActions">
                                   <button
                                     type="button"
-                                    className="mcpi-button mcpi-primary"
+                                    className="mcpi-button mcpi-small mcpi-primary"
                                     onClick={() => void saveEdit()}
                                     disabled={
                                       editing.saving ||
@@ -1834,7 +1788,6 @@ function InstalledPanel({
                                 </div>
                               </div>
                             )}
-                          {!server.editable && <p className="mcpi-hint">{t('readOnlyLayer')}</p>}
                           {probe && expanded === server.id && (
                             <ProbePanel
                               key={probe.key}
@@ -1854,13 +1807,6 @@ function InstalledPanel({
             </tbody>
           </table>
         </div>
-      )}
-
-      {servers.length > 0 && (
-        <p className="mcpi-scrollHint">
-          <Icon name="scroll" />
-          {t('scrollHint')}
-        </p>
       )}
     </section>
   );

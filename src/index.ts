@@ -46,7 +46,7 @@ import {
   updateProfileServer,
   validateSpec,
 } from './config.js';
-import type { HostContext } from './dsh-api.js';
+import type { HostContext, PeerScopeFace } from './dsh-api.js';
 import type {
   AssessResponse,
   DiagnoseResponse,
@@ -114,8 +114,9 @@ export function apply(ctx: HostContext): void {
       () =>
         ctx.webServer.register({
           kind: 'exact',
+          auth: 'required',
           path: `${ROUTE_PREFIX}/${path}`,
-          handler: (req, res) => route(ctx, options, req, res),
+          handler: (req, res, peer) => route(ctx, options, req, res, peer),
         }),
       `mcp-installer: /${path} route`,
     );
@@ -133,6 +134,7 @@ async function route(
   options: RouteOptions,
   req: IncomingMessage,
   res: ServerResponse,
+  peer?: PeerScopeFace,
 ): Promise<void> {
   const t = createTranslator(resolveLang(req.headers['accept-language']));
   try {
@@ -140,8 +142,9 @@ async function route(
       sendJson(res, 405, { ok: false, error: t.t('routes.methodNotAllowed') });
       return;
     }
-    if (!isSameOrigin(ctx, req)) {
-      sendJson(res, 403, { ok: false, error: t.t('routes.crossOrigin') });
+    const admission = admitRequest(ctx, req, peer);
+    if (!admission.ok) {
+      sendJson(res, admission.status, { ok: false, error: t.t(admission.code) });
       return;
     }
 
@@ -348,13 +351,70 @@ function alwaysOk(): number {
 
 // ── HTTP helpers ────────────────────────────────────────────────────────────
 
-/** Delegate Host, Origin, cross-site, and browser-auth checks to DSH. */
-export function isSameOrigin(ctx: HostContext, req: IncomingMessage): boolean {
-  try {
-    return ctx.connection.requestRejection(req) === undefined;
-  } catch {
-    return false;
+type AdmissionDecision =
+  | { ok: true }
+  | { ok: false; status: number; code: string };
+
+function rejectStatus(status: number): AdmissionDecision {
+  if (status === 401) return { ok: false, status: 401, code: 'routes.unauthorized' };
+  if (status === 503) return { ok: false, status: 503, code: 'routes.authUnavailable' };
+  return { ok: false, status: 403, code: 'routes.crossOrigin' };
+}
+
+function evaluatePeer(peer: PeerScopeFace): AdmissionDecision {
+  if (peer.signal?.aborted === true) {
+    return { ok: false, status: 401, code: 'routes.unauthorized' };
   }
+  if (peer.principal?.kind !== 'owner') {
+    return { ok: false, status: 403, code: 'routes.ownerRequired' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Admit a request via DSH 0.3+ (`webServer` admitted Peer or `connection.admit`)
+ * or legacy DSH 0.2.x (`connection.requestRejection`). Fails closed on any
+ * missing verifier, unknown return shape, non-owner Peer, or thrown error.
+ */
+export function admitRequest(
+  ctx: HostContext,
+  req: IncomingMessage,
+  peer?: PeerScopeFace,
+): AdmissionDecision {
+  if (peer !== undefined) {
+    return evaluatePeer(peer);
+  }
+  try {
+    const connection = ctx.connection;
+    if (typeof connection?.admit === 'function') {
+      const admission: unknown = connection.admit(req);
+      if (isRecord(admission)) {
+        if (typeof admission.rejection === 'number') {
+          return rejectStatus(admission.rejection);
+        }
+        if (isRecord(admission.peer)) {
+          return evaluatePeer(admission.peer as PeerScopeFace);
+        }
+      }
+      return { ok: false, status: 403, code: 'routes.crossOrigin' };
+    }
+    if (typeof connection?.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req);
+      return rejection === undefined ? { ok: true } : rejectStatus(rejection);
+    }
+    return { ok: false, status: 403, code: 'routes.crossOrigin' };
+  } catch {
+    return { ok: false, status: 403, code: 'routes.crossOrigin' };
+  }
+}
+
+/** Delegate Host, Origin, cross-site, and browser-auth checks to DSH. */
+export function isSameOrigin(
+  ctx: HostContext,
+  req: IncomingMessage,
+  peer?: PeerScopeFace,
+): boolean {
+  return admitRequest(ctx, req, peer).ok;
 }
 
 function readJsonBody(req: IncomingMessage, t: Translator): Promise<Record<string, unknown>> {

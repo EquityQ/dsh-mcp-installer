@@ -1559,3 +1559,65 @@ test('diffBackup computes semantic server diffs without exposing secret values',
     profile.cleanup();
   }
 });
+
+test('readInstalledServers reads tool counts from DSH 0.3+ tools.getAll() and handles unavailable root quietly', () => {
+  const profile = makeProfile();
+  try {
+    const loaderEntries = [
+      {
+        options: {
+          id: 'mcp-github',
+          name: MCP,
+          config: { serverName: 'github', transport: 'stdio', command: 'node' },
+        },
+        fiber: { state: 2 },
+      },
+    ];
+    const ctxWithGetAll = {
+      ...profile.ctx,
+      get(name) {
+        if (name === 'loader') return { entries: () => loaderEntries };
+        if (name === 'tools') {
+          return {
+            getAll: () => [
+              { name: 'mcp__github__list_issues' },
+              { name: 'mcp__github__create_pr' },
+              { name: 'unrelated_tool' },
+            ],
+          };
+        }
+        return profile.ctx.get(name);
+      },
+    };
+    const res = readInstalledServers(ctxWithGetAll);
+    assert.equal(res.toolsAvailable, true);
+    assert.equal(res.servers.length, 1);
+    assert.equal(res.servers[0].toolCount, 2);
+    assert.deepEqual(res.servers[0].tools, [
+      'mcp__github__create_pr',
+      'mcp__github__list_issues',
+    ]);
+
+    const ctxUnavailableRoot = {
+      ...profile.ctx,
+      get(name) {
+        if (name === 'loader') return { entries: () => loaderEntries };
+        if (name === 'tools') {
+          return {
+            getAll: () => {
+              const err = new Error('no root registry');
+              err.name = 'ToolRegistryUnavailableError';
+              throw err;
+            },
+          };
+        }
+        return profile.ctx.get(name);
+      },
+    };
+    const unavailable = readInstalledServers(ctxUnavailableRoot);
+    assert.equal(unavailable.toolsAvailable, false);
+    assert.deepEqual(unavailable.warnings, []);
+  } finally {
+    profile.cleanup();
+  }
+});

@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { apply, isSameOrigin, ROUTE_PREFIX } from '../lib/index.js';
+import { admitRequest, apply, isSameOrigin, ROUTE_PREFIX } from '../lib/index.js';
 import { SAMPLES } from './fixtures/samples.mjs';
 
 /**
@@ -24,17 +24,35 @@ import { SAMPLES } from './fixtures/samples.mjs';
  * `reject` is what the fake `connection.requestRejection` returns; `undefined`
  * admits the request, a number refuses it.
  */
-async function startHost({ reject = () => undefined, entries = () => [], profileDir } = {}) {
+async function startHost({
+  reject = () => undefined,
+  admit,
+  peer,
+  connection,
+  entries = () => [],
+  profileDir,
+} = {}) {
   const routes = new Map();
+  const routeDefs = new Map();
+  const resolvedConnection =
+    connection !== undefined
+      ? connection
+      : admit !== undefined
+        ? { admit }
+        : { requestRejection: reject };
   const ctx = {
     webServer: {
       register(route) {
         routes.set(route.path, route.handler);
-        return () => routes.delete(route.path);
+        routeDefs.set(route.path, route);
+        return () => {
+          routes.delete(route.path);
+          routeDefs.delete(route.path);
+        };
       },
       getOrigin: () => 'http://127.0.0.1',
     },
-    connection: { requestRejection: reject },
+    connection: resolvedConnection,
     effect(callback) {
       const dispose = callback();
       return typeof dispose === 'function' ? dispose : () => {};
@@ -57,7 +75,7 @@ async function startHost({ reject = () => undefined, entries = () => [], profile
       res.end(JSON.stringify({ ok: false, error: 'no route' }));
       return;
     }
-    void handler(req, res);
+    void (peer !== undefined ? handler(req, res, peer) : handler(req, res));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -65,6 +83,7 @@ async function startHost({ reject = () => undefined, entries = () => [], profile
   return {
     base,
     routes,
+    routeDefs,
     async close() {
       await new Promise((resolve) => server.close(resolve));
     },
@@ -121,6 +140,9 @@ test('routes: every route is registered under the documented prefix', async () =
       [...host.routes.keys()].sort(),
       expected.map((name) => `${ROUTE_PREFIX}/${name}`).sort(),
     );
+    for (const def of host.routeDefs.values()) {
+      assert.equal(def.auth, 'required', `route ${def.path} must require DSH auth`);
+    }
   } finally {
     await host.close();
     rmSync(root, { recursive: true, force: true });
@@ -528,14 +550,16 @@ test('routes: /diagnose refuses sse transport with a clear verdict', async () =>
   }
 });
 
-test('routes: request trust delegates to the authenticated DSH connection fence', () => {
+test('routes: request trust delegates to DSH 0.3+ peer/admit and legacy requestRejection', () => {
   const acceptedRequest = { method: 'POST', headers: {} };
+  const rejectedRequest = { method: 'POST', headers: { origin: 'https://evil.example' } };
+
+  // Legacy DSH 0.2.x `connection.requestRejection`
   const accepted = {
     connection: { requestRejection: (request) => (request === acceptedRequest ? undefined : 403) },
   };
   assert.equal(isSameOrigin(accepted, acceptedRequest), true);
 
-  const rejectedRequest = { method: 'POST', headers: { origin: 'https://evil.example' } };
   const rejected = {
     connection: { requestRejection: (request) => (request === rejectedRequest ? 403 : undefined) },
   };
@@ -549,6 +573,114 @@ test('routes: request trust delegates to the authenticated DSH connection fence'
     },
   };
   assert.equal(isSameOrigin(unavailable, acceptedRequest), false);
+
+  // DSH 0.3+ WebServer admitted Peer (no `requestRejection` on connection)
+  const dsh3Ctx = { connection: {} };
+  const ownerPeer = { principal: { kind: 'owner' }, signal: { aborted: false } };
+  const guestPeer = { principal: { kind: 'guest' }, signal: { aborted: false } };
+  const abortedPeer = { principal: { kind: 'owner' }, signal: { aborted: true } };
+  assert.equal(isSameOrigin(dsh3Ctx, acceptedRequest, ownerPeer), true);
+  assert.deepEqual(admitRequest(dsh3Ctx, acceptedRequest, guestPeer), {
+    ok: false,
+    status: 403,
+    code: 'routes.ownerRequired',
+  });
+  assert.deepEqual(admitRequest(dsh3Ctx, acceptedRequest, abortedPeer), {
+    ok: false,
+    status: 401,
+    code: 'routes.unauthorized',
+  });
+  assert.equal(isSameOrigin(dsh3Ctx, acceptedRequest, {}), false);
+
+  // DSH 0.3+ `connection.admit(req)` when no Peer is pre-supplied
+  const admitOwner = { connection: { admit: () => ({ peer: ownerPeer }) } };
+  assert.equal(isSameOrigin(admitOwner, acceptedRequest), true);
+
+  const admitGuest = { connection: { admit: () => ({ peer: guestPeer }) } };
+  assert.deepEqual(admitRequest(admitGuest, acceptedRequest), {
+    ok: false,
+    status: 403,
+    code: 'routes.ownerRequired',
+  });
+
+  const admitUnauth = { connection: { admit: () => ({ rejection: 401 }) } };
+  assert.deepEqual(admitRequest(admitUnauth, acceptedRequest), {
+    ok: false,
+    status: 401,
+    code: 'routes.unauthorized',
+  });
+
+  const admitForbidden = { connection: { admit: () => ({ rejection: 403 }) } };
+  assert.deepEqual(admitRequest(admitForbidden, rejectedRequest), {
+    ok: false,
+    status: 403,
+    code: 'routes.crossOrigin',
+  });
+
+  const admitServiceUnavailable = { connection: { admit: () => ({ rejection: 503 }) } };
+  assert.deepEqual(admitRequest(admitServiceUnavailable, acceptedRequest), {
+    ok: false,
+    status: 503,
+    code: 'routes.authUnavailable',
+  });
+
+  // Missing both `admit` and `requestRejection` fails closed
+  assert.equal(isSameOrigin({ connection: {} }, acceptedRequest), false);
+});
+
+test('routes: DSH 0.3+ WebServer peer and connection.admit work end-to-end', async () => {
+  const { root, profileDir } = tempProfile();
+  const ownerPeer = { principal: { kind: 'owner' }, signal: { aborted: false } };
+  const guestPeer = { principal: { kind: 'guest' }, signal: { aborted: false } };
+  try {
+    const peerHost = await startHost({ profileDir, connection: {}, peer: ownerPeer });
+    try {
+      const ok = await call(peerHost.base, 'servers');
+      assert.equal(ok.status, 200);
+      assert.equal(ok.payload.ok, true);
+    } finally {
+      await peerHost.close();
+    }
+
+    const guestHost = await startHost({ profileDir, connection: {}, peer: guestPeer });
+    try {
+      const denied = await call(guestHost.base, 'servers', {
+        headers: { 'accept-language': 'en-US' },
+      });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.payload.ok, false);
+      assert.match(denied.payload.error, /Owner access/i);
+    } finally {
+      await guestHost.close();
+    }
+
+    const admitHost = await startHost({
+      profileDir,
+      admit: () => ({ peer: ownerPeer }),
+    });
+    try {
+      const ok = await call(admitHost.base, 'status');
+      assert.equal(ok.status, 200);
+      assert.equal(ok.payload.ok, true);
+    } finally {
+      await admitHost.close();
+    }
+
+    const unauthHost = await startHost({
+      profileDir,
+      admit: () => ({ rejection: 401 }),
+    });
+    try {
+      const denied = await call(unauthHost.base, 'servers');
+      assert.equal(denied.status, 401);
+      assert.equal(denied.payload.ok, false);
+      assert.match(denied.payload.error, /身份验证/);
+    } finally {
+      await unauthHost.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('routes: /update, /delete, and /toggle enforce expectHash optimistic locking', async () => {

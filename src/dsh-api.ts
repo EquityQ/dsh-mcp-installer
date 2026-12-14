@@ -1,35 +1,55 @@
 /**
  * Minimal local mirror of the DSH Host APIs this plugin touches.
  *
- * These are the exact shapes confirmed against the running DSH 0.2.1-rc.2
- * deployment by the Cordis Inspect providers (host `Service` for
- * `webServer` / `loader` / `profileContext`, and the installed
- * `@deepseek-ai/dsh-host-webserver` WebRoute contract). They are intentionally
+ * Covers both DSH 0.3+ (`webServer` route `auth` + admitted `PeerScope`,
+ * `connection.admit`, `tools.getAll`) and legacy DSH 0.2.x
+ * (`connection.requestRejection`, `tools.schemas`). They are intentionally
  * narrow: a plugin only needs the members it calls, and DSH does not publish
  * these runtime types to third-party bundles.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
+/** Authenticated Peer admitted by DSH 0.3+ WebServer / Connection. */
+export interface PeerScopeFace {
+  readonly principal?: { readonly kind?: string };
+  readonly signal?: { readonly aborted?: boolean };
+}
+
+/** Outcome of DSH 0.3+ `ctx.connection.admit(request)`. */
+export type PeerAdmissionFace =
+  | { readonly peer: PeerScopeFace }
+  | { readonly rejection: number };
+
 export interface WebRoute {
   kind: 'exact' | 'prefix';
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+  /** Route authentication policy in DSH 0.3+; defaults to `'required'`. */
+  auth?: 'required' | 'anonymous' | 'deny';
+  handler: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    peer?: PeerScopeFace,
+  ) => void | Promise<void>;
 }
 
 /** The slice of `ctx.webServer` this plugin uses. */
 export interface WebServerFace {
   register(route: WebRoute): () => void;
-  getOrigin(): string;
+  getOrigin?(): string;
 }
 
 /** DSH's authenticated Host/Origin request admission service. */
 export interface ConnectionFace {
   /**
-   * Return a HTTP status when the request must be refused, or `undefined` to
-   * admit it. DSH performs the Host, Origin, cross-site and browser-auth
-   * checks here, so a plugin never re-implements them.
+   * DSH 0.3+: apply the Host/Origin source policy and credential verifiers,
+   * returning either an admitted Peer or an HTTP rejection status.
    */
-  requestRejection(request: IncomingMessage): number | undefined;
+  admit?(request: IncomingMessage): PeerAdmissionFace;
+  /**
+   * DSH 0.2.x legacy: return an HTTP status when the request must be refused,
+   * or `undefined` to admit it.
+   */
+  requestRejection?(request: IncomingMessage): number | undefined;
 }
 
 /** The plain-data `profileContext` service provided by the profile launcher. */
@@ -60,7 +80,10 @@ export interface LoaderFace {
 
 /** The slice of the Host tool registry used to count registered MCP tools. */
 export interface ToolRegistryFace {
-  schemas(scope?: unknown): Array<{ name?: unknown }>;
+  /** DSH 0.3+: list tool definitions visible in the current scope. */
+  getAll?(scope?: unknown): ReadonlyArray<{ name?: unknown }>;
+  /** DSH 0.2.x legacy: list projected tool schemas. */
+  schemas?(scope?: unknown): Array<{ name?: unknown }>;
 }
 
 /** The slice of the Host plugin context used by this bundle. */

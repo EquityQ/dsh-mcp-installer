@@ -16,6 +16,18 @@ export const routesMessages: MessageCatalog = {
     zh: '拒绝跨源请求。',
     en: 'Cross-origin request rejected.',
   },
+  'routes.unauthorized': {
+    zh: '未通过身份验证，请刷新页面或重新登录后重试。',
+    en: 'Unauthorized. Reload the page or sign in again.',
+  },
+  'routes.ownerRequired': {
+    zh: '仅所有者会话允许管理 MCP 服务器。',
+    en: 'Owner access is required to manage MCP servers.',
+  },
+  'routes.authUnavailable': {
+    zh: '身份验证服务暂不可用，请稍后重试。',
+    en: 'Authentication is temporarily unavailable. Try again shortly.',
+  },
   'routes.internalError': {
     zh: '请求处理失败：{detail}',
     en: 'Request failed: {detail}',

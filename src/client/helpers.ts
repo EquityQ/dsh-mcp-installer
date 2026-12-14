@@ -175,6 +175,8 @@ function payloadError(payload: Record<string, unknown>, status: number): string 
 export async function getJson<T>(route: string, body?: unknown): Promise<T> {
   const response = await fetch(`${API_PREFIX}/${route}`, {
     method: body === undefined ? 'GET' : 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });

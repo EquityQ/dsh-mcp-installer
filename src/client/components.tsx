@@ -1,5 +1,5 @@
 /**
- * Presentational and sub-panel components used by `src/client/page.tsx`.
+ * Minimalist presentational and sub-panel components used by `src/client/page.tsx`.
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -34,11 +34,9 @@ import {
   installOutcome,
   isJsExpression,
   isSensitiveValue,
-  layerCountSummary,
   nameIssueKey,
   pinPackageInArgs,
   request,
-  sourceLabel,
   strategyHintKey,
   strategyLabelKey,
   upgradeUrlToHttps,
@@ -185,7 +183,23 @@ export function BackupsPanel({
 
   return (
     <div className="mcpi-subPanel">
-      <SectionHead icon="history" title={t('backupTitle')} hint={t('backupHint')} />
+      <div className="mcpi-subPanelHead">
+        <Icon name="history" />
+        <strong>{t('backupTitle')}</strong>
+        {keep !== undefined && (
+          <span className="mcpi-statLine">{fill(t, 'backupKeep', { n: keep })}</span>
+        )}
+        <span className="mcpi-spacer" />
+        <button
+          type="button"
+          className="mcpi-iconButton mcpi-tinyButton"
+          onClick={onClose}
+          title={t('dismiss')}
+          aria-label={t('dismiss')}
+        >
+          <Icon name="close" />
+        </button>
+      </div>
       {conflict && (
         <ConflictBanner
           t={t}
@@ -303,7 +317,6 @@ export function BackupsPanel({
                       onClick={() => void inspectBackupDiff(entry)}
                       disabled={restoring !== undefined}
                     >
-                      <Icon name="history" />
                       {restoring === entry.name ? t('backupRestoring') : t('backupRestore')}
                     </button>
                   </td>
@@ -313,12 +326,6 @@ export function BackupsPanel({
           </table>
         </div>
       )}
-      {keep !== undefined && <p className="mcpi-hint">{fill(t, 'backupKeep', { n: keep })}</p>}
-      <div className="mcpi-actions">
-        <button type="button" className="mcpi-button" onClick={onClose}>
-          {t('cancel')}
-        </button>
-      </div>
     </div>
   );
 }
@@ -370,8 +377,31 @@ export function ExportPanel({ t, onClose }: { t: Translate; onClose: () => void 
 
   return (
     <div className="mcpi-subPanel">
-      <SectionHead icon="download" title={t('exportTitle')} hint={t('exportHint')} />
+      <div className="mcpi-subPanelHead">
+        <Icon name="download" />
+        <strong>{t('exportTitle')}</strong>
+        {data && (
+          <span className="mcpi-statLine">{fill(t, 'exportServers', { n: data.servers })}</span>
+        )}
+        <span className="mcpi-spacer" />
+        {data && (
+          <button type="button" className="mcpi-button mcpi-small" onClick={() => void copy()}>
+            <Icon name="copy" />
+            {copied === 'ok' ? t('copied') : t('copy')}
+          </button>
+        )}
+        <button
+          type="button"
+          className="mcpi-iconButton mcpi-tinyButton"
+          onClick={onClose}
+          title={t('dismiss')}
+          aria-label={t('dismiss')}
+        >
+          <Icon name="close" />
+        </button>
+      </div>
       {error && <p className="mcpi-errorText">{error}</p>}
+      {copied === 'failed' && <p className="mcpi-hint">{t('copyFailed')}</p>}
       {loading && (
         <div className="mcpi-center">
           <span className="mcpi-spinner" aria-hidden="true" />
@@ -388,26 +418,11 @@ export function ExportPanel({ t, onClose }: { t: Translate; onClose: () => void 
             value={data.content}
             aria-label={t('exportTitle')}
           />
-          <div className="mcpi-inline">
-            <button type="button" className="mcpi-button mcpi-small" onClick={() => void copy()}>
-              <Icon name="copy" />
-              {copied === 'ok' ? t('copied') : t('copy')}
-            </button>
-            {copied === 'failed' && <span className="mcpi-hint">{t('copyFailed')}</span>}
-            <span className="mcpi-stat">{fill(t, 'exportServers', { n: data.servers })}</span>
-            <span className="mcpi-spacer" />
-            <button type="button" className="mcpi-button mcpi-small" onClick={onClose}>
-              {t('cancel')}
-            </button>
-          </div>
-          <div className="mcpi-kv">
-            <span className="mcpi-kvLabel">{t('exportRedacted')}</span>
-            <ChipRow values={data.redacted} empty={t('exportNoneRedacted')} mono />
-          </div>
-          {data.file && (
-            <p className="mcpi-hint">
-              {t('target')}: <code className="mcpi-code mcpi-breakable">{data.file}</code>
-            </p>
+          {data.redacted.length > 0 && (
+            <div className="mcpi-kv">
+              <span className="mcpi-kvLabel">{t('exportRedacted')}</span>
+              <ChipRow values={data.redacted} empty={t('exportNoneRedacted')} mono />
+            </div>
           )}
         </>
       )}
@@ -476,7 +491,7 @@ export function ProbePanel({
           </span>
         )}
         {result && (
-          <span className="mcpi-meta">
+          <span className="mcpi-statLine">
             {fill(t, 'probeDuration', { ms: result.durationMs })}
           </span>
         )}
@@ -492,7 +507,7 @@ export function ProbePanel({
         </button>
         <button
           type="button"
-          className="mcpi-button mcpi-small"
+          className="mcpi-iconButton mcpi-tinyButton"
           onClick={onClose}
           title={t('dismiss')}
           aria-label={t('dismiss')}
@@ -534,23 +549,19 @@ export function ProbePanel({
                   message: result.message,
                 })}
           </p>
-          <div className="mcpi-detailGrid">
-            <DetailItem label={t('probeServerInfo')}>
-              <span>
-                {result.serverInfo?.name ?? t('none')}
-                {result.serverInfo?.version ? ` · ${result.serverInfo.version}` : ''}
-              </span>
-            </DetailItem>
-            <DetailItem label={t('probeProtocol')}>
-              <code className="mcpi-code">{result.protocolVersion ?? t('none')}</code>
-            </DetailItem>
-            <DetailItem label={t('probeCode')}>
-              <code className="mcpi-code">{result.code}</code>
-            </DetailItem>
-            <DetailItem label={t('probeStage')}>
-              <span>{t(diagnoseStageLabelKey(result.stage))}</span>
-            </DetailItem>
-          </div>
+          {(result.serverInfo?.name || result.protocolVersion) && (
+            <div className="mcpi-inline">
+              {result.serverInfo?.name && (
+                <span className="mcpi-hint">
+                  {result.serverInfo.name}
+                  {result.serverInfo.version ? ` ${result.serverInfo.version}` : ''}
+                </span>
+              )}
+              {result.protocolVersion && (
+                <code className="mcpi-code">{result.protocolVersion}</code>
+              )}
+            </div>
+          )}
           {result.tools && result.tools.length > 0 && (
             <details className="mcpi-warnBox">
               <summary className="mcpi-warnTitle">
@@ -565,12 +576,7 @@ export function ProbePanel({
               </div>
             </details>
           )}
-          {result.detail && (
-            <>
-              <p className="mcpi-hint">{t('probeDetailLabel')}</p>
-              <pre className="mcpi-pre">{result.detail}</pre>
-            </>
-          )}
+          {result.detail && <pre className="mcpi-pre">{result.detail}</pre>}
         </>
       )}
     </div>
@@ -615,14 +621,20 @@ export function PreviewTableRow({
       message,
     }));
 
+  const targetText = formatTarget(row.spec);
+
   return (
     <>
       <tr
         className={`mcpi-clickRow${row.include ? ' mcpi-rowOn' : ''}${open ? ' mcpi-rowOpen' : ''}${
           row.risk.installable ? '' : ' mcpi-rowBlocked'
         }`}
+        onClick={() => setOpen((value) => !value)}
       >
-        <td className="mcpi-colInclude">
+        <td
+          className="mcpi-colInclude"
+          onClick={(event) => event.stopPropagation()}
+        >
           <input
             type="checkbox"
             aria-label={row.spec.name}
@@ -633,7 +645,6 @@ export function PreviewTableRow({
         </td>
         <td>
           <div className="mcpi-name">{row.draft.name || row.original.name}</div>
-          <div className="mcpi-meta">{sourceLabel(t, row.spec.source)}</div>
           {row.spec.name !== row.original.name && (
             <div className="mcpi-meta mcpi-metaEdited">
               {fill(t, 'nameChangedFrom', { name: row.original.name })}
@@ -641,31 +652,30 @@ export function PreviewTableRow({
           )}
         </td>
         <td>
-          <TransportBadge transport={row.spec.transport} />
-        </td>
-        <td>
-          <code className="mcpi-code mcpi-target" title={formatTarget(row.spec)}>
-            {formatTarget(row.spec)}
-          </code>
-        </td>
-        <td>
-          <RiskChip t={t} level={row.risk.level} />
-          <div className="mcpi-meta">
-            {row.risk.networkAccess ? `${t('network')} · ` : ''}
-            {row.risk.credentialKeys.length > 0
-              ? `${t('credentials')}: ${row.risk.credentialKeys.join(', ')}`
-              : ''}
+          <div className="mcpi-targetCell" title={targetText}>
+            <TransportBadge transport={row.spec.transport} />
+            <span className="mcpi-target">{targetText}</span>
           </div>
+        </td>
+        <td onClick={(event) => event.stopPropagation()}>
+          <RiskChip t={t} level={row.risk.level} />
           {!row.risk.installable && <div className="mcpi-errorText">{t('unsupported')}</div>}
           {nameIssue !== undefined && (
             <div className="mcpi-errorText">{t(nameIssueKey(nameIssue))}</div>
           )}
           {row.issue && <div className="mcpi-errorText">{row.issue}</div>}
           {row.risk.requiresAcknowledgement && row.risk.installable && (
-            <label className="mcpi-ack">
-              <input type="checkbox" checked={row.ack} disabled={disabled} onChange={onToggleAck} />
-              <span>{t('ack')}</span>
-            </label>
+            <div>
+              <label className="mcpi-ack">
+                <input
+                  type="checkbox"
+                  checked={row.ack}
+                  disabled={disabled}
+                  onChange={onToggleAck}
+                />
+                <span>{t('ack')}</span>
+              </label>
+            </div>
           )}
         </td>
         <td className="mcpi-colChevron">
@@ -674,7 +684,10 @@ export function PreviewTableRow({
             className="mcpi-chevronButton"
             aria-label={open ? t('collapseRow') : t('expandRow')}
             title={open ? t('collapseRow') : t('expandRow')}
-            onClick={() => setOpen((value) => !value)}
+            onClick={(event) => {
+              event.stopPropagation();
+              setOpen((value) => !value);
+            }}
           >
             <Icon name="chevron" className={`mcpi-chevron${open ? ' mcpi-chevronOpen' : ''}`} />
           </button>
@@ -682,7 +695,7 @@ export function PreviewTableRow({
       </tr>
       {open && (
         <tr className="mcpi-detailRow">
-          <td colSpan={6}>
+          <td colSpan={5}>
             {normalized && <p className="mcpi-hint mcpi-hintWarn">{t('nameNormalizedHint')}</p>}
             <DraftEditor
               t={t}
@@ -770,7 +783,7 @@ export function PreviewTableRow({
             <div className="mcpi-editActions">
               <button
                 type="button"
-                className="mcpi-button"
+                className="mcpi-button mcpi-small"
                 onClick={() => setProbe({ spec: row.spec, key: `${index}:${Date.now()}` })}
                 title={canProbe(row.spec) ? t('testConnection') : t('probeUnavailable')}
                 aria-label={t('testConnection')}
@@ -779,9 +792,6 @@ export function PreviewTableRow({
                 <Icon name="play" />
                 {t('testConnection')}
               </button>
-              {!canProbe(row.spec) && (
-                <span className="mcpi-hint">{t('probeUnavailable')}</span>
-              )}
             </div>
             {probe && (
               <ProbePanel
@@ -842,8 +852,7 @@ function DraftEditor({
   const revealKey = (section: 'env' | 'headers', position: number) => `${section}:${position}`;
 
   return (
-    <div className="mcpi-editForm">
-      <p className="mcpi-hint">{t('previewEditHint')}</p>
+    <div className="mcpi-editForm" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
       <div className="mcpi-fieldRow">
         <label className="mcpi-field mcpi-fieldWide">
           <span>{t('draftName')}</span>
@@ -858,10 +867,7 @@ function DraftEditor({
         </label>
         <div className="mcpi-field mcpi-fieldNarrow">
           <span>{t('colTransport')}</span>
-          <div>
-            <TransportBadge transport={row.spec.transport} />
-          </div>
-          <span className="mcpi-meta">{t('transportReadonly')}</span>
+          <TransportBadge transport={row.spec.transport} />
         </div>
       </div>
       {nameIssue !== undefined && <p className="mcpi-errorText">{t(nameIssueKey(nameIssue))}</p>}
@@ -882,12 +888,11 @@ function DraftEditor({
             <textarea
               value={draft.args}
               spellCheck={false}
-              rows={3}
+              rows={2}
               disabled={disabled}
               onChange={(event) => edit({ args: event.target.value })}
             />
           </label>
-          <p className="mcpi-hint">{t('draftArgsHint')}</p>
           <EntryTable
             t={t}
             title={t('draftEnv')}
@@ -979,9 +984,7 @@ export function EntryTable({
           {t('addEntry')}
         </button>
       </div>
-      {entries.length === 0 ? (
-        <p className="mcpi-hint">{t('noEntries')}</p>
-      ) : (
+      {entries.length > 0 && (
         <div className="mcpi-tableWrap mcpi-tableWrapShort">
           <table className="mcpi-table mcpi-entryTable">
             <thead>
@@ -1104,7 +1107,6 @@ export function StrategyPicker({
           </button>
         ))}
       </div>
-      <p className="mcpi-hint">{t(strategyHintKey(value))}</p>
     </div>
   );
 }
@@ -1128,18 +1130,12 @@ export function ConflictBanner({
         <Icon name="alert" />
         <strong>{t('conflictTitle')}</strong>
       </div>
-      <p className="mcpi-hint">{t('conflictBody')}</p>
-      <p className="mcpi-errorText mcpi-preWrap">{conflict.message}</p>
-      {conflict.currentHash && (
-        <p className="mcpi-hint">
-          {t('conflictHash')}: <code className="mcpi-code">{conflict.currentHash.slice(0, 16)}…</code>
-        </p>
-      )}
+      <p className="mcpi-hint mcpi-preWrap">{conflict.message || t('conflictBody')}</p>
       <div className="mcpi-actions">
-        <button type="button" className="mcpi-button" onClick={onDismiss}>
+        <button type="button" className="mcpi-button mcpi-small" onClick={onDismiss}>
           {t('dismiss')}
         </button>
-        <button type="button" className="mcpi-button mcpi-primary" onClick={onRetry}>
+        <button type="button" className="mcpi-button mcpi-small mcpi-primary" onClick={onRetry}>
           <Icon name="refresh" />
           {t('conflictRetry')}
         </button>
@@ -1177,16 +1173,10 @@ export function ResultCard({
           <h3 className="mcpi-cardTitle">
             {partial ? t('partialTitle') : t('doneTitle')}
           </h3>
-          <p className="mcpi-hint">{partial ? t('partialHint') : t('reinstallHint')}</p>
+          {result.message && <p className="mcpi-hint">{result.message}</p>}
         </div>
       </div>
 
-      {result.file && (
-        <div className="mcpi-kv">
-          <span className="mcpi-kvLabel">{t('target')}</span>
-          <code className="mcpi-code mcpi-breakable">{result.file}</code>
-        </div>
-      )}
       {result.installed && result.installed.length > 0 && (
         <div className="mcpi-kv">
           <span className="mcpi-kvLabel">{t('installedNames')}</span>
@@ -1217,7 +1207,6 @@ export function ResultCard({
           <code className="mcpi-code mcpi-breakable">{result.backupFile}</code>
         </div>
       )}
-      <p className="mcpi-doneMessage">{result.message}</p>
 
       {activation && (
         <div className={`mcpi-activation${activation.timedOut ? ' mcpi-activationWarn' : ''}`}>
@@ -1251,13 +1240,11 @@ export function ResultCard({
         </div>
       )}
 
-      {!activation && !partial && <p className="mcpi-hint">{t('doneTabHint')}</p>}
       <div className="mcpi-actions">
         <button type="button" className="mcpi-button" onClick={onInstallAnother}>
           {t('installAnother')}
         </button>
         <button type="button" className="mcpi-button mcpi-primary" onClick={onViewInstalled}>
-          <Icon name="server" />
           {t('viewInstalled')}
         </button>
       </div>
@@ -1270,7 +1257,8 @@ export function ResultCard({
 export function StatusStrip({ t, status }: { t: Translate; status: StatusState }) {
   if (status.error) {
     return (
-      <div className="mcpi-status">
+      <div className="mcpi-statusBar">
+        <span className="mcpi-statusDot mcpi-statusDotErr" />
         <span className="mcpi-errorText">
           {t('statusError')}: {status.error}
         </span>
@@ -1278,48 +1266,20 @@ export function StatusStrip({ t, status }: { t: Translate; status: StatusState }
     );
   }
   if (!status.value) {
-    return <div className="mcpi-status">{t('loadingStatus')}</div>;
+    return <div className="mcpi-statusBar">{t('loadingStatus')}</div>;
   }
-  const { file, profile, existing, writable, hash, layerCounts, warnings, backups } = status.value;
+  const { file, writable, warnings } = status.value;
   return (
-    <div className="mcpi-status">
-      <div className="mcpi-statusRow">
-        <span className="mcpi-statusLabel">{t('target')}</span>
-        <code className="mcpi-code mcpi-breakable">{file}</code>
-        <span className={writable ? 'mcpi-okText' : 'mcpi-errorText'}>
-          {writable ? t('writable') : t('readonly')}
-        </span>
-      </div>
-      <div className="mcpi-statusRow">
-        {profile && (
-          <>
-            <span className="mcpi-statusLabel">{t('profile')}</span>
-            <span>{profile}</span>
-          </>
-        )}
-        <span className="mcpi-statusLabel">{t('existing')}</span>
-        <span>
-          {existing.length > 0
-            ? existing.map((server) => `${server.serverName} (${server.id})`).join(', ')
-            : t('none')}
-        </span>
-      </div>
-      <div className="mcpi-statusRow">
-        <span className="mcpi-statusLabel">{t('layerCountsLabel')}</span>
-        <span>{layerCountSummary(layerCounts, t)}</span>
-        <span className="mcpi-statusLabel">{t('backupTitle')}</span>
-        <span>{fill(t, 'summaryBackups', { n: backups.length })}</span>
-        <span className="mcpi-statusLabel">{t('fileHash')}</span>
-        <code className="mcpi-code" title={hash}>
-          {hash === '' ? t('none') : `${hash.slice(0, 12)}…`}
-        </code>
-      </div>
-      {warnings.length > 0 && (
-        <div className="mcpi-statusRow">
-          <span className="mcpi-statusLabel">{t('warnings')}</span>
-          <span className="mcpi-warnText">{warnings.join('; ')}</span>
-        </div>
-      )}
+    <div className="mcpi-statusBar">
+      <span
+        className={`mcpi-statusDot ${writable ? 'mcpi-statusDotOk' : 'mcpi-statusDotErr'}`}
+        title={writable ? t('writable') : t('readonly')}
+      />
+      <span className="mcpi-pathText" title={file}>
+        {file}
+      </span>
+      {!writable && <span className="mcpi-errorText">{t('readonly')}</span>}
+      {warnings.length > 0 && <span className="mcpi-warnText">{warnings.join('; ')}</span>}
     </div>
   );
 }
@@ -1336,40 +1296,13 @@ export function StepBar({ t, step }: { t: Translate; step: number }) {
             }`}
           >
             <span className="mcpi-stepDot">{index < step ? <Icon name="check" /> : index + 1}</span>
-            <span className="mcpi-stepLabel">{label}</span>
+            <span>{label}</span>
           </div>
           {index < steps.length - 1 && (
             <span className={`mcpi-stepLine${index < step ? ' mcpi-stepLineDone' : ''}`} />
           )}
         </Fragment>
       ))}
-    </div>
-  );
-}
-
-export function SectionHead({
-  icon,
-  title,
-  hint,
-  aside,
-  kind,
-}: {
-  icon: IconName;
-  title: string;
-  hint?: string;
-  aside?: ReactNode;
-  kind?: 'error';
-}) {
-  return (
-    <div className="mcpi-sectionHead">
-      <div className="mcpi-sectionTitleRow">
-        <span className={`mcpi-sectionIcon${kind === 'error' ? ' mcpi-sectionIconError' : ''}`}>
-          <Icon name={icon} />
-        </span>
-        <h3 className={`mcpi-cardTitle${kind === 'error' ? ' mcpi-errorText' : ''}`}>{title}</h3>
-        {aside && <div className="mcpi-sectionAside">{aside}</div>}
-      </div>
-      {hint && <p className="mcpi-hint">{hint}</p>}
     </div>
   );
 }
